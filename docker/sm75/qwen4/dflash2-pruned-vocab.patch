@@ -1,0 +1,38 @@
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -723,9 +723,25 @@
+         if target.hf_config.model_type == "inkling2_loop":
+             self.candidate_logits_processor.head_dtype = target.head_dtype
+ 
++    def maybe_init_pruned_draft_lm_head(self) -> None:
++        from .dflash2_pruned_vocab import PrunedDraftLMHead
++
++        proc = self.candidate_logits_processor
++        self._pruned_draft_lm_head = PrunedDraftLMHead.try_build(
++            self.lm_head,
++            proc.org_vocab_size,
++            proc.scale,
++            proc.soft_cap,
++        )
++
+     def compute_candidates(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
++        pruned = getattr(self, "_pruned_draft_lm_head", None)
++        if pruned is not None:
++            return pruned.get_top_k_tokens(
++                hidden_states, self.model.candidate_selector.top_k
++            )
+         return self.candidate_logits_processor.get_top_k_tokens(
+             self.lm_head, hidden_states, self.model.candidate_selector.top_k
+         )
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -79,4 +79,7 @@
+             del dflash_model.lm_head
+         dflash_model.lm_head = target_lm_head
+ 
++    if hasattr(dflash_model, "maybe_init_pruned_draft_lm_head"):
++        dflash_model.maybe_init_pruned_draft_lm_head()
++
+     return dflash_model

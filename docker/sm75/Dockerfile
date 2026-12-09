@@ -141,11 +141,22 @@ RUN --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
     install -m 0644 /qwen4-patches/sm75_fused_fragments.py "$site/vllm/model_executor/layers/"; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-sm75-cublas-paged-wmma.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-sm75-decode-wmma.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-prefill-tune.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/ple-mmap-gather.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/tp2-gdn-decode-sm75.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/dflash2-pruned-vocab.patch; \
     install -m 0644 /qwen4-patches/qsa_sm75_prefill.py /qwen4-patches/qsa_sm75_wmma.py \
-        /qwen4-patches/qsa_direct_dcp_fp32.py "$site/vllm/models/qwen4_exp/nvidia/"; \
+        /qwen4-patches/qsa_direct_dcp_fp32.py /qwen4-patches/ple_mmap_helper.py "$site/vllm/models/qwen4_exp/nvidia/"; \
     install -m 0644 /qwen4-patches/qsa_sm75_paged.py /qwen4-patches/qsa_sm75_indexer.py "$site/vllm/models/qwen4_exp/nvidia/ops/"; \
+    install -m 0644 /qwen4-patches/dflash2_pruned_vocab.py "$site/vllm/model_executor/models/"; \
+    g++ -O3 -fopenmp -shared -fPIC /qwen4-patches/ple_mmap_gather.cpp -o "$site/vllm/models/qwen4_exp/nvidia/ple_mmap_gather.so"; \
     TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS="$MAX_JOBS" python3 /qwen4-patches/build-sm75.py "$site"; \
-    python3 -m compileall -q "$site/vllm/models/qwen4_exp/nvidia" "$site/vllm/model_executor/layers/sm75_fused_fragments.py"
+    python3 -m compileall -q "$site/vllm/models/qwen4_exp/nvidia" \
+        "$site/vllm/model_executor/layers/sm75_fused_fragments.py" \
+        "$site/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py" \
+        "$site/vllm/model_executor/models/dflash2_pruned_vocab.py" \
+        "$site/vllm/model_executor/models/qwen3_dflash2.py" \
+        "$site/vllm/v1/worker/gpu/spec_decode/dflash/utils.py"
 
 # Fuse the NVFP4 weight and router scales before the SM75 FP16 conversion.
 RUN --mount=type=bind,from=marlin-sources,source=/vllm.tar.gz,target=/vllm.tar.gz \

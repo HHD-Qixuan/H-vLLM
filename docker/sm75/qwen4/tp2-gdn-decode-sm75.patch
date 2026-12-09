@@ -1,0 +1,36 @@
+--- a/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
++++ b/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
+@@ -219,21 +219,28 @@
+     num_warps = 4
+     if (
+         os.environ.get("VLLM_QWEN4_SM75_TUNING") == "1"
++        and os.environ.get("VLLM_QWEN4_SM75_GDN_DECODE_TUNE", "1") != "0"
+         and current_platform.get_device_capability() == (7, 5)
+-        and (B, T, N, H, HV, K, V) == (1, 8, 1, 4, 8, 128, 128)
++        and B == 1
++        and (H, HV) in ((4, 8), (8, 16))
++        and (K, V) == (128, 128)
+         and initial_state is not None
+         and initial_state.dtype == torch.float32
+         and q.dtype == torch.float16
+         and cu_seqlens is not None
+         and ssm_state_indices is not None
+-        and num_accepted_tokens is not None
+         and use_qk_l2norm_in_kernel
+         and inplace_final_state
+         and not is_kda
+     ):
+-        BV, NV = 16, 8
+-        num_stages = 1
+-        logger.info_once("SM75 GDN decode uses 16 state columns for 8 tokens.")
++        BV = int(os.environ.get("VLLM_QWEN4_SM75_GDN_DECODE_BV", "16"))
++        NV = triton.cdiv(V, BV)
++        num_stages = int(os.environ.get("VLLM_QWEN4_SM75_GDN_DECODE_STAGES", "1"))
++        num_warps = int(os.environ.get("VLLM_QWEN4_SM75_GDN_DECODE_WARPS", "4"))
++        logger.info_once(
++            "SM75 GDN decode tuned: H=%d HV=%d BV=%d NV=%d stages=%d warps=%d.",
++            H, HV, BV, NV, num_stages, num_warps,
++        )
+ 
+ 
+     if cu_seqlens is not None and q.shape[0] != 1:
