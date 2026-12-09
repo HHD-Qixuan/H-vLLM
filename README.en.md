@@ -1,24 +1,25 @@
 <!-- markdownlint-disable MD001 MD041 -->
 # vLLM 2080 Ti Definitive (Qwen4 Dual 2080 Ti Speedup Fork)
 
-[简体中文（默认首页）](README.md) | [Full Tuning & Ablation Notes](docs/qwen4-2x2080ti-tp2-optimization.md)
+[简体中文（默认首页）](README.md) | [Detailed Notes & Reverted Ablations](docs/qwen4-2x2080ti-tp2-optimization.md)
 
 Based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.5-post2`) and upstream [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating `@cghgoe`'s [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292) (`933d945a`) plus 5 target-lossless speedups for `Qwen4-35B-A3B-NVFP4 + DFlash2` on dual RTX 2080 Ti 22GB (TP2). All upstream licenses, credits, and original docs are preserved below.
 
-## Benchmarks (2x RTX 2080 Ti 22GB, NVLink, FP8 KV)
+## Benchmarks (2x RTX 2080 Ti 22GB, 250W, NVLink, FP8 KV)
 
-| Workload | Cold Baseline (165W) | This Fork (165W, dedicated RAM) | This Fork (250W, shared host) |
-| --- | ---: | ---: | ---: |
-| Synthetic 4K/128 (`AL=8`) | 2623 / 393 | 5458 / 437 | **6287 / 467** |
-| Synthetic 32K/512 (`AL=8`) | 1928 / 354 | 5137 / 444 | **6033 / 470** |
-| Real Coding 4K/512 | 2492 / 215 | **5018 / 252** | 5611 / 223* |
-| Real Coding 32K/512 | 2089 / 194 | 4971 / 221 | **5861 / 240** |
-| Long Context 64K / 128K Needle | - | 4832/219 · 4580/194 (PASS) | **5715/219 · 5401/241** (PASS) |
-| Chinese Tech 4K/512 | - | **4979 / 142** (full vocab 122) | 5693 / 133* |
-| Concurrent B=2 Coding 4K/256 | - | 4904 / 289 (144/req) | **5591 / 330** (165/req) |
-| Concurrent B=4 Coding 4K/256 | 1858 / 177 | 5022 / 383 (96/req) | **5997 / 431** (108/req) |
+| Workload | Prefill | Decode | Notes |
+| --- | ---: | ---: | --- |
+| Synthetic 4K in / 128 out | `6287 tok/s` | `467 tok/s` | `17.0 ms/step` (`AL=8.0`) |
+| Synthetic 32K in / 512 out | `6033 tok/s` | `470 tok/s` | `17.0 ms/step` (`AL=8.0`) |
+| Real Coding 4K in / 512 out | `5611 tok/s` | `223 tok/s` | Shared host RAM, 58% PLE cache* |
+| Real Coding 32K in / 512 out | `5861 tok/s` | `240 tok/s` | Mean `AL=4.74` |
+| Long Context 64K Needle | `5715 tok/s` | `219 tok/s` | TTFT `11.5 s`, needle PASS |
+| Long Context 128K Needle | `5401 tok/s` | `241 tok/s` | TTFT `24.2 s`, needle PASS |
+| Chinese Tech 4K in / 512 out | `5693 tok/s` | `133 tok/s` | Shared host RAM, 58% PLE cache* |
+| Concurrent B=2 Coding (4K / 256) | `5591 tok/s` | `330 tok/s` | `165 tok/s` per req, wall `2.69 s` |
+| Concurrent B=4 Coding (4K / 256) | `5997 tok/s` | `431 tok/s` | `108 tok/s` per req, wall `4.47 s` |
 
-Format: `Prefill / Decode (tok/s)`. Vision, tool calling, thinking mode, and 6K prefix caching all pass. At 250W: peak 254-264W, 1890-1905 MHz SM clock, max 67 C. `*` During the 250W run, other GPUs on the same host occupied RAM, limiting PLE PageCache residency to 58% (vs 91% in the dedicated 165W run) and adding ~2-3 ms/step of cold-token disk faults on 4K coding/Chinese.
+Environment: 32 GiB host RAM; vision, tool calling, thinking mode, and 6K prefix cache all pass; peak GPU temp 67 C. `*` Other GPUs on the same host occupied RAM during this run, limiting PLE PageCache to 58%; dedicated RAM improves 4K coding/Chinese decode further.
 
 ## What Changed (Target-Lossless)
 

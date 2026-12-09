@@ -6,7 +6,7 @@ Built on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-D
 
 ## 1. Test Hardware
 
-- GPUs: `2x RTX 2080 Ti 22GB` (SM75, NVLink NV2, TP2), tested at both `165 W` and temporary `250 W` power limits.
+- GPUs: `2x RTX 2080 Ti 22GB` (SM75, NVLink NV2, TP2, 250W).
 - Host: `AMD EPYC 7302 16-Core`, `31.17 GiB` RAM.
 - Checkpoints: `RadixArk/Qwen4-35B-A3B-NVFP4` (including 19.1 GiB PLE table) + `RadixArk/Qwen4-35B-A3B-Dflash2`, FP8 KV, DFlash2 `K=7`.
 
@@ -36,22 +36,22 @@ For upstream `./launcher.sh`, set `VLLM_DOCKER_IMAGE=vllm-2080ti-qwen4-tp2-opt:v
 4. **Opt-In Pruned Draft Vocab (`dflash2_pruned_vocab.py`, default `off`)**: `147k` prunes only DFlash2's draft `lm_head` while target verification stays exact over all 248,320 tokens; 100% CJK and 99.6% code coverage, aligned for `TP=1/2/4/8`. Keep `off` for JP/KR/RU/AR.
 5. **QSA Prefill Threshold & Tuning**: `VLLM_SM75_QSA_INDEXER_MIN_SEQ=8192`, `MAX_BATCHED_TOKENS=8192`, `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1` (`-0.23 to -0.33 ms/step`).
 
-## 4. Benchmarks (165W vs 250W)
+## 4. Benchmarks (2x RTX 2080 Ti 22GB, 250W, FP8 KV)
 
-| Lane | Cold Baseline (165W) | Fork Full Vocab (165W) | Fork `147k` (165W dedicated) | Fork `147k` (250W shared host*) |
-| --- | ---: | ---: | ---: | ---: |
-| Synth `4K/128` (`AL=8`) | `2623 / 393.1` (`20.19 ms`) | `5660 / 425.5` (`18.66 ms`) | `5458 / 437.1` (`18.16 ms`) | **`6287 / 466.8`** (`17.01 ms`) |
-| Synth `32K/512` (`AL=8`) | `1928 / 353.8` (`22.57 ms`) | `5074 / 434.0` (`18.40 ms`) | `5137 / 444.0` (`17.98 ms`) | **`6033 / 469.5`** (`17.01 ms`) |
-| Coding `4K/512` | `2492 / 214.6` (`21.1 ms`) | `5059 / 245.3` (`19.21 ms`) | **`5018 / 252.3`** (`19.02 ms`) | `5611 / 223.2*` (`21.00 ms`) |
-| Coding `32K/512` | `2089 / 193.7` (`23.3 ms`) | `4975 / 228.8` (`19.26 ms`) | `4971 / 220.6` (`18.99 ms`) | **`5861 / 239.6`** (`19.75 ms`) |
-| `64K/512` Needle | - | `4832 / 209.1` PASS | `4832 / 218.7` (TTFT `13.54 s`) PASS | **`5715 / 218.6`** (TTFT `11.45 s`) PASS |
-| `128K/512` Needle | - | `4564 / 211.0` PASS | `4580 / 194.0` (TTFT `28.60 s`) PASS | **`5401 / 241.4`** (TTFT `24.25 s`) PASS |
-| Chinese `zh_4k` (`4K/512`) | - | `4963 / 121.5` (`AL=2.44`) | **`4979 / 141.6`** (`AL=2.71`) | `5693 / 132.7*` (`AL=2.75`) |
-| Concurrent `B=2` (`4K/256`) | - | `4835 / 278.1` (`139/req`) | `4904 / 288.7` (`144/req`) | **`5591 / 330.3`** (`165/req`, `2.685 s`) |
-| Concurrent `B=4` (`4K/256`) | `1858 / 176.5` (`44/req`) | `4998 / 371.1` (`93/req`) | `5022 / 382.6` (`96/req`) | **`5997 / 430.6`** (`108/req`, `4.468 s`) |
-| Vision / Tool / Thinking / 6K Prefix | - | All PASS | All PASS | All PASS (`0.22s / 0.46s / 0.19s / 4608 tok`) |
+| Workload | Prefill | Decode | Step Latency / Mean AL | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Synth `4K` in / `128` out | `6287 tok/s` | `466.8 tok/s` | `17.01 ms` / `AL=8.00` | Median of 3 runs |
+| Synth `32K` in / `512` out | `6033 tok/s` | `469.5 tok/s` | `17.01 ms` / `AL=8.00` | Full accept |
+| Real Coding `4K` in / `512` out | `5611 tok/s` | `223.2 tok/s` | `21.00 ms` / `AL=4.73` | Shared host RAM, 58% PLE cache* |
+| Real Coding `32K` in / `512` out | `5861 tok/s` | `239.6 tok/s` | `19.75 ms` / `AL=4.74` | Code refactor task |
+| `64K` Coding Needle | `5715 tok/s` | `218.6 tok/s` | `19.32 ms` / `AL=4.25` | TTFT `11.45 s`, needle PASS |
+| `128K` Coding Needle | `5401 tok/s` | `241.4 tok/s` | `19.78 ms` / `AL=4.79` | TTFT `24.25 s`, needle PASS |
+| Chinese Tech `4K` in / `512` out | `5693 tok/s` | `132.7 tok/s` | `20.70 ms` / `AL=2.75` | Shared host RAM, 58% PLE cache* |
+| Concurrent `B=2` (`4K` / `256`) | `5591 tok/s` | `330.3 tok/s` | `27.43 ms` / `AL=4.51` | `165.2 tok/s` per req, wall `2.69 s` |
+| Concurrent `B=4` (`4K` / `256`) | `5997 tok/s` | `430.6 tok/s` | `41.54 ms` / `AL=4.51` | `107.7 tok/s` per req, wall `4.47 s` |
+| Vision / Tool / Thinking / 6K Prefix | - | - | - | All PASS (`0.22s / 0.46s / 0.19s / 4608 tok`) |
 
-`*` At 250W: peak 254-264W (`p90 247-251W`), 1890-1905 MHz SM clock, max 66-67 C. Because other GPUs on the host were running a separate workload sharing host RAM, PLE PageCache stayed at `58.0%` (vs `91.1%` during the dedicated 165W run), adding ~2-3 ms/step of cold-token disk faults on 4K coding/Chinese, while prefill (`+15% to +18%`), synthetic decode (`470 tok/s`), and `B=4` (`431 tok/s`) scaled directly with 250W headroom.
+Peak power 254-264W (`p90 247-251W`), 1890-1905 MHz SM clock, max temp 66-67 C. `*` Because other GPUs on the same host occupied RAM during this run, PLE PageCache stayed at `58.0%`, adding ~2-3 ms/step of cold-token disk faults on 4K coding/Chinese; dedicated host RAM keeps PLE residency above `91%`.
 
 ## 5. Reverted Ablations
 
