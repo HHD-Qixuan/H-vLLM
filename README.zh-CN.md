@@ -1,63 +1,59 @@
 <!-- markdownlint-disable MD001 MD041 -->
-# ⚡ vLLM 2080 Ti Definitive Edition（Qwen4 SM75 TP2 深度优化分支）
+# vLLM 2080 Ti Definitive（Qwen4 双卡 2080 Ti 提速版）
 
-语言：[English](README.md) | 简体中文
+[English](README.en.md) | [详细说明与消融记录](docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md)
 
-> **派生分支说明（`HHD-Qixuan/vLLM-2080Ti-Definitive`）**：本仓库基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`v0.3.5-post2`）与上游 [vLLM](https://github.com/vllm-project/vllm)（`v0.34.0`），集成了 `@cghgoe` 的上游 PR #292（rev `933d945a`），并补充了在 `2x RTX 2080 Ti 22GB（TP2，NVLink，165 W，32 GiB 内存）` 上验证通过的多项目标无损优化。下文完整保留全部上游署名、许可证与原版文档。
+基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`v0.3.5-post2`）和上游 [vLLM](https://github.com/vllm-project/vllm)（`v0.34.0`），合入 `@cghgoe` 的 [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292)（`933d945a`），针对双 2080 Ti 22G（TP2）跑 `Qwen4-35B-A3B-NVFP4 + DFlash2` 做了 5 项无损提速。原项目所有协议、署名和文档完整保留在下方。
 
-## 本分支核心优化一览（`Qwen4-35B-A3B-NVFP4 + DFlash2`）
+## 实测速度（双 2080 Ti 22G，NVLink，FP8 KV）
 
-| 实测项（`2x 2080 Ti 22GB`，`FP8 KV`，`165 W`） | 冷基线（`v0.3.5-post1`, `batch=2048`） | 本分支全词表（`248k`） | 本分支推荐档（`147k` 草稿词表） | `147k` 相对冷基线提升 |
-| --- | ---: | ---: | ---: | ---: |
-| 合成 `4K/128`（`AL=8`）PP / TG | `2623 / 393.1`（`20.19 ms`） | `5660 / 425.5`（`18.66 ms`） | `5458 / 437.1`（`18.16 ms`） | `+108.1% PP` / `+11.2% TG` |
-| 合成 `32K/512`（`AL=8`）PP / TG | `1928 / 353.8`（`22.57 ms`） | `5074 / 434.0`（`18.40 ms`） | `5137 / 444.0`（`17.98 ms`） | `+166.4% PP` / `+25.5% TG` |
-| 真实代码 `4K/512` PP / TG | `2492 / 214.6`（`21.1 ms`） | `5059 / 245.3`（`19.21 ms`） | `5018 / 252.3`（`19.02 ms`, `AL=4.85`） | `+101.4% PP` / `+17.6% TG` |
-| 真实代码 `32K/512` PP / TG | `2089 / 193.7`（`23.3 ms`） | `4975 / 228.8`（`19.26 ms`） | `4971 / 220.6`（`18.99 ms`） | `+138.0% PP` / `-18.5% ms/step` |
-| 真实代码 `64K / 128K` 大海捞针 | - | `4832/209` · `4564/211` PASS | `4832/219` · `4580/194` PASS | 精准命中 PASS |
-| 真实中文技术 `zh_4k`（`4K/512`） | - | `4963 / 121.5`（`AL=2.44`） | `4979 / 141.6`（`AL=2.71`） | 相对 `248k` TG `+16.5%` |
-| 并发 `B=4` 真实代码 `4K/256` | `1858 / 176.5`（`44.1/路`） | `4998 / 371.1`（`92.8/路`） | `5022 / 382.6`（`95.7/路`） | `+170.3% PP` / `+116.8% TG` |
+| 场景 | 原版冷基线（165W） | 本分支（165W，独享内存） | 本分支（250W，同机混跑） |
+| --- | ---: | ---: | ---: |
+| 合成 4K/128（满接收） | 2623 / 393 | 5458 / 437 | **6287 / 467** |
+| 合成 32K/512（满接收） | 1928 / 354 | 5137 / 444 | **6033 / 470** |
+| 真实代码 4K/512 | 2492 / 215 | **5018 / 252** | 5611 / 223* |
+| 真实代码 32K/512 | 2089 / 194 | 4971 / 221 | **5861 / 240** |
+| 长文 64K / 128K 捞针 | - | 4832/219 · 4580/194（全中） | **5715/219 · 5401/241**（全中） |
+| 中文技术 4K/512 | - | **4979 / 142**（全词表 122） | 5693 / 133* |
+| 2 并发代码 4K/256 | - | 4904 / 289（单路 144） | **5591 / 330**（单路 165） |
+| 4 并发代码 4K/256 | 1858 / 177 | 5022 / 383（单路 96） | **5997 / 431**（单路 108） |
 
-### 在 `v0.3.5-post2` 基础上新增的 5 项改动
+注：数据格式为 `Prefill / Decode (tok/s)`；视觉、工具调用、思考模式、6K 前缀缓存全部通过；250W 下实测峰值功耗 254-264W、核心频率 1890-1905 MHz、最高温度 67 C。标 `*` 两项是因为 250W 测试时同机另有其他卡占用宿主机内存，PLE 页缓存只驻留了 58%（165W 独享测试时为 91%），冷词读盘拉高了约 2-3 ms 单步耗时。
 
-1. **集成上游 PR #292（`@cghgoe`，rev `933d945a`）**：SM75 原生 WMMA QSA 解码索引核 + 捕获安全 FP8 LUT 预热，使 WMMA paged QSA 注意力进入解码 CUDA Graph（`B=4 TG +40.7%`）。
-2. **零系统调用只读共享 `mmap` + OpenMP PLE 聚集与 PageCache 预热**：使用可移植参数（`-O3 -fopenmp`，不绑定特定 CPU 指令集）编译，双 TP 进程共享同一份 OS PageCache、零额外匿名内存（微延迟降 `76x-194x`，端到端降 `0.40 ms/step`，与原版 `preadv` 逐字节一致）；配合 `tools/warm_ple_pagecache.py` 让 `32 GiB 内存` 主机 10 秒内将 `19.1 GiB` PLE 表的 `91%-94%` 驻留内存且零 OOM。
-3. **解锁 SM75 GDN 解码核对 TP2（`H=8, HV=16`）与多并发支持**：突破原版硬编码 `TP=4/B=1` 限制，开放 `BV/STAGES/WARPS` 调优（68-72 SM 双卡推荐 `BV=8, WARPS=2`）。
-4. **可选 DFlash2 均衡 TP 草稿词表裁剪（`VLLM_DFLASH2_PRUNED_VOCAB_MODE`）**：默认关闭（`off`）；开启 `147k` 仅裁剪草稿提议投影（保留 `100%` 中文、`99.6%` 代码及全部 276 个控制 token，适配 `TP=1/2/4/8`），目标主模型 `248,320` 全词表验证数学完全无损。
-5. **可配置 QSA 预填充索引分片阈值（`VLLM_SM75_QSA_INDEXER_MIN_SEQ=8192`）**，并打通 `tools/docker_runtime.sh`（使用原版 `./launcher.sh` 时不再强行覆盖用户设定的 `VLLM_QWEN4_SM75_GDN_WARPS`，并默认开启 PR #293 `VLLM_QWEN4_SM75_FUSED_FRAGMENTS=1`）。
+## 改了什么（不损主模型精度）
 
-### 硬件与环境通用性说明
+1. **合入 PR #292**：QSA 解码和索引改走 SM75 WMMA 核并进 CUDA Graph，4 并发解码提速 40%。
+2. **32G 内存稳跑 PLE**：19G 的 PLE 词表在 32G 内存上开 `cpu_offload` 会卡死；改用只读共享 `mmap` 替代原版 `preadv`（双卡共享一份页缓存、零额外内存，与原版逐字节一致），配合预热脚本 10 秒热进内存，解码每步少 0.4 ms。
+3. **放开双卡 GDN 解码优化**：原版把 SM75 GDN 解码写死只认 4 卡单并发，现放开双卡和多并发，双 2080 Ti 用 `BV=8, WARPS=2` 最快。
+4. **可选裁剪草稿词表（默认关闭）**：开 `147k` 只砍 DFlash2 草稿投影头，主模型完整 248k 词表验证完全不变；覆盖 100% 中文和 99.6% 代码，中英文都比全词表快。常用日/韩/俄/阿语设 `off` 即可。
+5. **补齐参数与脚本**：QSA 预填充索引阈值调到 `8192`；提供 1 分钟增量 Dockerfile、通用启动脚本和零依赖测速脚本，同时兼容原版 `./launcher.sh`。
 
-| 模块 | 适用范围 | 其他硬件配置建议 |
-| --- | --- | --- |
-| 增量 Overlay（`Dockerfile.qwen4-tp2-overlay`） | 任意 Linux x86-64 SM75 主机（支持 `v0.3.5-post2` 与 `v0.3.5-post1`） | 使用通用 x86-64 编译选项（`-O3 -fopenmp`）；若底座为 `v0.3.5-post1` 自动补齐 `v0.3.5-post2` 补丁 |
-| PLE `mmap` + `warm_ple_pagecache.py` | 任意内存容量（`32 GiB` 或 `>=64 GiB`）与 CPU 核数 | 启动脚本 `PLE_PLACEMENT=auto` 自动按内存切换（`<56 GiB` 用 `ssd` + PageCache 预热，`>=56 GiB` 用 `ram`）；OpenMP 线程自动取 `min(8, 核心数/2)` |
-| GDN 解码解锁 + PR #292 + PR #293 | `2x 2080 Ti`、`2x TITAN RTX`、`2x RTX 6000 / T40`、`2x T10`、`4x T10` | 同时兼容 `./launcher.sh` 与 `tools/serve_qwen4_2x2080ti.sh`；16 GiB 显卡（`2x T10`）将 `MAX_BATCHED_TOKENS` 降至 `4096`、`SPARSE_INDEXER_MAX_LOGITS_MB` 设为 `32`；`TP=4` 可尝试 `GDN_DECODE_BV=16 WARPS=4` |
-| 草稿词表裁剪（`147k`） | Qwen4（`vocab=248,320`），`TP=1/2/4/8` | 默认 `off`；非 248,320 词表模型自动跳过；日/韩/俄/阿语为主时保持 `off` |
-| FlashInfer PCIe IPC AllReduce | NVLink 与支持 P2P 的 PCIe 主板 | 无 P2P 主机将 `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0` 并追加 `--disable-custom-all-reduce`（或用 `./launcher.sh` 自动回退） |
-
-### 3 步快速构建、启动与一键实测
+## 3 步直接跑和测
 
 ```bash
-# 1. 基于官方 v0.3.5-post2 约 1 分钟构建增量优化镜像（底座为 v0.3.5-post1 可加 --build-arg BASE_IMAGE=...:v0.3.5-post1）
-docker build --platform linux/amd64 \
-  -f docker/sm75/Dockerfile.qwen4-tp2-overlay \
-  -t vllm-2080ti-qwen4-tp2-opt:v0.3.5-post2 .
+# 1. 基于官方 v0.3.5-post2 约 1 分钟打上增量层（底座是 post1 就加 --build-arg BASE_IMAGE=ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post1）
+docker build --platform linux/amd64 -f docker/sm75/Dockerfile.qwen4-tp2-overlay -t vllm-2080ti-qwen4-tp2-opt:v0.3.5-post2 .
 
-# 2. 复制并修改本地路径（MODEL_DIR、DRAFT_DIR、GPU_DEVICES）后一键启动
+# 2. 填好模型路径和显卡号后启动
 cp tools/qwen4_2x2080ti_opt.env.example qwen4_2x2080ti.env
 ./tools/serve_qwen4_2x2080ti.sh start qwen4_2x2080ti.env
 
-# 3. 零依赖一键测速与验收（仅需 Python 3 标准库，支持 --suite smoke | quick | full）
+# 3. 零依赖一键测速（只要 Python 3，可选 smoke / quick / full）
 python3 tools/bench_qwen4.py --base-url http://127.0.0.1:8080/v1 --suite quick
 ```
 
-完整 14 轮消融记录（含负向回退项）与调优指南：[docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md](docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md) · [English Guide](docs/qwen4-2x2080ti-tp2-optimization.md)。
+## 其他机器怎么改
+
+- **内存**：默认 `PLE_PLACEMENT=auto`，小于 56G 自动走 `ssd` + 页缓存预热，大于等于 56G 直接进内存。
+- **其他 SM75 卡**：TITAN RTX / RTX 6000 / T40 24G 可直接套用；16G 卡（2x T10）把 `MAX_BATCHED_TOKENS` 改 `4096`、`SPARSE_INDEXER_MAX_LOGITS_MB` 改 `32`；4 卡（4x T10）把 `TP_SIZE` 改 `4`，尝试 `GDN_DECODE_BV=16 WARPS=4`。
+- **无 P2P 主板**：设 `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0` 并加 `--disable-custom-all-reduce`，或直接用 `./launcher.sh`（会自动回退）。
 
 ---
 
-## 上游 `vLLM 2080 Ti Definitive Edition` 原版说明
+## 原版上游说明（weicj/vLLM-2080Ti-Definitive）
 
 ![vLLM 2080 Ti Definitive Edition 题图](docs/assets/vllm-2080ti-definitive-title.jpeg)
+
 
 面向双 RTX 2080 Ti 及其他 SM75 GPU 的 vLLM 专用推理运行时，包括 Tesla
 T10/T40/T4、TITAN RTX 和 Quadro RTX 6000/8000。

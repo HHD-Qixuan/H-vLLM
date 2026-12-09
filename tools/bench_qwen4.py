@@ -468,11 +468,12 @@ def run_concurrent(
     tot_p = sum(r["prompt_tokens"] for r in ok)
     tot_c = sum(r["completion_tokens"] for r in ok)
     max_ttft = max((r["ttft_s"] for r in ok), default=0.0)
-    max_dec = max((r["decode_s"] for r in ok), default=1e-6)
+    mean_dec = statistics.mean(r["decode_s"] for r in ok) if ok else 1e-6
     agg_pp = round(tot_p / max(1e-6, max_ttft), 2)
-    agg_tg = round(max(1, tot_c - len(ok)) / max(1e-6, max_dec), 2)
-    if spec.get("drafts", 0) > 0:
-        spec["ms_per_step"] = round(max_dec * 1000.0 / spec["drafts"], 2)
+    agg_tg = round(tot_c / max(1e-6, mean_dec), 2)
+    if ok and spec.get("drafts", 0) > 0:
+        steps_per_req = spec["drafts"] / len(ok)
+        spec["ms_per_step"] = round(mean_dec * 1000.0 / max(1e-6, steps_per_req), 2)
     for r in ok:
         r.pop("text_full", None)
     return {
@@ -480,6 +481,8 @@ def run_concurrent(
         "concurrency": len(prompts),
         "succeeded": len(ok),
         "wall_s": round(wall_s, 3),
+        "max_ttft_s": round(max_ttft, 4),
+        "mean_decode_s": round(mean_dec, 4),
         "prefill_tok_s": agg_pp,
         "decode_tok_s": agg_tg,
         "per_req_tg": round(agg_tg / max(1, len(ok)), 2),
