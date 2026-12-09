@@ -26,6 +26,8 @@ profile 和验证资料。它基于上游 vLLM。再发布派生版本时必须�
 
 版本记录：[CHANGELOG.md](CHANGELOG.md)
 
+> **派生分支说明（`HHD-Qixuan/vLLM-2080Ti-Definitive`）**：本仓库基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`v0.3.5-post2`），集成了 `@cghgoe` 的上游 PR #292（rev `933d945a`），并补充了面向 `2x RTX 2080 Ti 22GB（TP2，32 GiB 内存）` 运行 `Qwen4-35B-A3B-NVFP4 + DFlash2` 的目标无损优化（零系统调用只读 `mmap` + OpenMP PLE 聚集、PLE PageCache 预热工具、TP2 GDN 解码解锁、可选 `147k` 均衡 TP2 草稿词表裁剪、QSA 预填充索引 `MIN_SEQ` 调节及约 1 分钟增量 Overlay Dockerfile）。快速上手、脚本与完整实测验收详见 [docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md](docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md)。
+
 ## 💡 主要支持架构
 
 本项目的运行时覆盖 NVIDIA Turing（SM75，CUDA 计算能力 7.5）全系列显卡。

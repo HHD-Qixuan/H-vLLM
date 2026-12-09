@@ -14,3 +14,5 @@
 | [dflash2-fp8kv-4x262K-text-image.env](nvfp4/dflash2-fp8kv-4x262K-text-image.env) | 4 x 262K | FP8 | DFlash2/7 | text+image |
 
 以上四档使用双 RTX 2080 Ti 22 GiB NVLink 和 TP2，v0.3.5 吞吐待复测，预填充分块为 4,096 tokens。感谢 Discord 网友 `t_h_e_c_h_e_f` 和 B 站用户 **小田切十三** 提供此前的社区测试。 [社区测试](https://www.bilibili.com/opus/1278196741390204982)
+
+本派生分支针对 `2x RTX 2080 Ti 22GB` NVFP4 + DFlash2 的增量 Overlay 镜像、通用启动脚本（`tools/serve_qwen4_2x2080ti.sh`）、PLE PageCache 预热脚本（`tools/warm_ple_pagecache.py`）与完整实测验收（含 128K 捞针、中文、视觉、工具调用与 4 并发），详见 [docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md](../../../docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md)。

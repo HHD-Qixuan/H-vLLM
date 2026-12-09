@@ -28,6 +28,8 @@ Starting with 0.3.x, deployments use Docker. Native builds are available in the 
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 
+> **Derivative Fork Notice (`HHD-Qixuan/vLLM-2080Ti-Definitive`)**: This fork is based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.5-post2`) and integrates upstream PR #292 (`@cghgoe`, rev `933d945a`) plus lossless-to-target `2x RTX 2080 Ti 22GB (TP2, 32 GiB RAM)` optimizations for `Qwen4-35B-A3B-NVFP4 + DFlash2` (zero-syscall `mmap` + OpenMP PLE gather, PLE PageCache warmer, TP2 GDN decode unlock, opt-in `147k` balanced-TP2 pruned draft vocab, QSA prefill indexer `MIN_SEQ`, and a ~1-minute incremental overlay Dockerfile). See [docs/qwen4-2x2080ti-tp2-optimization.md](docs/qwen4-2x2080ti-tp2-optimization.md) for quick start, scripts, and full acceptance benchmarks.
+
 ## 💡 Primary GPU Architecture
 
 The runtime targets the full NVIDIA Turing GPU family (SM75, CUDA compute
