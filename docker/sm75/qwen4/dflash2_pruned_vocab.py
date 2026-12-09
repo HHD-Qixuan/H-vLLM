@@ -22,14 +22,14 @@ from vllm.model_executor.layers.logits_processor import _topk
 
 logger = init_logger(__name__)
 
-# All presets are multiples of 256 (128 per TP2 rank for optimal Tensor Core alignment)
+# All presets are multiples of 256 (aligned for TP=1, 2, 4, 8 Tensor Core shapes)
 # and retain all 276 Qwen4 special/control tokens [248044..248320).
 _PRESETS: dict[str, list[tuple[int, int]]] = {
-    # 90,112 tokens (36.3% of 248,320; 45,056/rank): core code/ASCII + top 24.3K CJK + specials
+    # 90,112 tokens (36.3% of 248,320; 45,056/rank at TP2): core code/ASCII + top 24.3K CJK + specials
     "90k": [(0, 65536), (98304, 122604), (248044, 248320)],
-    # 114,688 tokens (46.2% of 248,320; 57,344/rank): 82K code/ASCII + 32.5K CJK + specials
+    # 114,688 tokens (46.2% of 248,320; 57,344/rank at TP2): 82K code/ASCII + 32.5K CJK + specials
     "114k": [(0, 81920), (98304, 130796), (248044, 248320)],
-    # 147,456 tokens (59.4% of 248,320; 73,728/rank): 100% ASCII/code + 99.9% CJK + specials
+    # 147,456 tokens (59.4% of 248,320; 73,728/rank at TP2): 100% CJK + 99.6% code + all specials
     "147k": [(0, 147180), (248044, 248320)],
 }
 
@@ -46,9 +46,10 @@ def build_kept_ids(mode: str, org_vocab_size: int, tp_size: int) -> torch.Tensor
     if spans is None:
         logger.warning("Unknown VLLM_DFLASH2_PRUNED_VOCAB_MODE=%r; using full vocab.", mode)
         return None
-    if org_vocab_size < 248320:
+    if org_vocab_size != 248320:
         logger.warning(
-            "Vocab size %d < 248320; skipping DFlash2 pruned vocab.", org_vocab_size
+            "Vocab size %d != 248320 (Qwen4); skipping DFlash2 pruned vocab.",
+            org_vocab_size,
         )
         return None
     parts = [torch.arange(lo, hi, dtype=torch.int64) for lo, hi in spans]

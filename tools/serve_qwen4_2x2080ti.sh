@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Portable Docker lifecycle launcher for Qwen4-35B-A3B-NVFP4 + DFlash2
-# on 2x RTX 2080 Ti 22GB (SM75, TP2) with optional PLE PageCache warming.
+# Portable Docker lifecycle launcher for Qwen4-35B-A3B on SM75 GPUs
+# (2x RTX 2080 Ti 22GB, 2x TITAN RTX / RTX 6000 / T40 24GB, 2x/4x T10 16GB)
+# with optional DFlash2 speculative decoding and PLE PageCache warming.
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -20,6 +21,22 @@ load_cfg() {
   GPU_DEVICES=${GPU_DEVICES:-"0,1"}
   HOST=${HOST:-127.0.0.1}
   PORT=${PORT:-8080}
+}
+
+resolve_ple_placement() {
+  local mode=${1:-auto}
+  if [[ "$mode" == "ssd" || "$mode" == "ram" ]]; then
+    printf '%s\n' "$mode"
+    return 0
+  fi
+  local mem_kb mem_gib
+  mem_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  mem_gib=$((mem_kb / 1024 / 1024))
+  if (( mem_gib >= 56 )); then
+    printf 'ram\n'
+  else
+    printf 'ssd\n'
+  fi
 }
 
 stop_srv() {
@@ -75,23 +92,31 @@ start_srv() {
 
   : "${DOCKER_IMAGE:?DOCKER_IMAGE is required in config}"
   : "${MODEL_DIR:?MODEL_DIR is required in config}"
-  : "${DRAFT_DIR:?DRAFT_DIR is required in config}"
   [[ -d "$MODEL_DIR" ]] || { echo "MODEL_DIR does not exist: $MODEL_DIR" >&2; exit 1; }
-  [[ -d "$DRAFT_DIR" ]] || { echo "DRAFT_DIR does not exist: $DRAFT_DIR" >&2; exit 1; }
+
+  SPEC_METHOD=${SPEC_METHOD:-dflash}
+  if [[ "$SPEC_METHOD" != "none" ]]; then
+    : "${DRAFT_DIR:?DRAFT_DIR is required when SPEC_METHOD!=none}"
+    [[ -d "$DRAFT_DIR" ]] || { echo "DRAFT_DIR does not exist: $DRAFT_DIR" >&2; exit 1; }
+    DRAFT_DIR=$(cd -- "$DRAFT_DIR" && pwd)
+  fi
 
   CACHE_DIR=${CACHE_DIR:-"$ROOT/cache/qwen4"}
   CACHE_DIR=$(mkdir -p "$CACHE_DIR" && cd -- "$CACHE_DIR" && pwd)
   MODEL_DIR=$(cd -- "$MODEL_DIR" && pwd)
-  DRAFT_DIR=$(cd -- "$DRAFT_DIR" && pwd)
 
   SERVED_NAME=${SERVED_NAME:-"qwen4-35b-a3b-nvfp4"}
+  DTYPE=${DTYPE:-half}
+  QUANTIZATION=${QUANTIZATION:-modelopt_mixed}
+  KV_CACHE_DTYPE=${KV_CACHE_DTYPE:-fp8}
+  MOE_BACKEND=${MOE_BACKEND:-marlin}
   TP_SIZE=${TP_SIZE:-2}
   GPU_UTIL=${GPU_UTIL:-0.95}
   MAX_MODEL_LEN=${MAX_MODEL_LEN:-262144}
   MAX_NUM_SEQS=${MAX_NUM_SEQS:-4}
   MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-8192}
   LONG_PREFILL_TOKEN_THRESHOLD=${LONG_PREFILL_TOKEN_THRESHOLD:-8192}
-  PLE_PLACEMENT=${PLE_PLACEMENT:-ssd}
+  PLE_PLACEMENT=$(resolve_ple_placement "${PLE_PLACEMENT:-auto}")
   SPEC_TOKENS=${SPEC_TOKENS:-7}
   DRAFT_ATTN_BACKEND=${DRAFT_ATTN_BACKEND:-TRITON_ATTN}
   DRAFT_KV_DTYPE=${DRAFT_KV_DTYPE:-float16}
@@ -119,27 +144,6 @@ start_srv() {
   done
   gpu_uuids=$(IFS=,; printf '%s' "${uuids[*]}")
 
-  SPEC_JSON=$("$PYTHON_BIN" - "$SPEC_TOKENS" "$DRAFT_DIR" "$DRAFT_ATTN_BACKEND" "$DRAFT_KV_DTYPE" "$DRAFT_SAMPLE_METHOD" "${DISABLE_PADDED_DRAFTER:-0}" "${USE_LOCAL_ARGMAX:-0}" "${DRAFT_TP_SIZE:-}" <<'PY'
-import json, sys
-toks, model, backend, kv, sample, dis_pad, local_argmax, draft_tp = sys.argv[1:]
-cfg = {
-    "method": "dflash",
-    "num_speculative_tokens": int(toks),
-    "model": model,
-    "attention_backend": backend,
-    "kv_cache_dtype": kv,
-    "draft_sample_method": sample,
-}
-if dis_pad == "1":
-    cfg["disable_padded_drafter_batch"] = True
-if local_argmax == "1":
-    cfg["use_local_argmax_reduction"] = True
-if draft_tp:
-    cfg["draft_tensor_parallel_size"] = int(draft_tp)
-print(json.dumps(cfg, separators=(",", ":")))
-PY
-)
-
   DOCKER_OPTS=(
     --name "$CONTAINER_NAME"
     --network host
@@ -158,9 +162,11 @@ PY
     --env "VLLM_KV_CACHE_LAYOUT=$KV_CACHE_LAYOUT"
     --env "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=${SPARSE_INDEXER_MAX_LOGITS_MB:-128}"
     -v "$MODEL_DIR:$MODEL_DIR:ro"
-    -v "$DRAFT_DIR:$DRAFT_DIR:ro"
     -v "$CACHE_DIR:$CACHE_DIR"
   )
+  if [[ "$SPEC_METHOD" != "none" ]]; then
+    DOCKER_OPTS+=(-v "$DRAFT_DIR:$DRAFT_DIR:ro")
+  fi
 
   if [[ -n "${EXTRA_ENVS:-}" ]]; then
     for kv in $EXTRA_ENVS; do
@@ -173,7 +179,7 @@ PY
     --port "$PORT"
     --model "$MODEL_DIR"
     --served-model-name "$SERVED_NAME"
-    --dtype half
+    --dtype "$DTYPE"
     --tensor-parallel-size "$TP_SIZE"
     --generation-config auto
     --gpu-memory-utilization "$GPU_UTIL"
@@ -182,9 +188,8 @@ PY
     --max-num-seqs "$MAX_NUM_SEQS"
     --max-num-batched-tokens "$MAX_BATCHED_TOKENS"
     --trust-remote-code
-    --quantization modelopt_mixed
-    --kv-cache-dtype fp8
-    --moe-backend marlin
+    --kv-cache-dtype "$KV_CACHE_DTYPE"
+    --moe-backend "$MOE_BACKEND"
     --kernel-config.enable_jit_warmup=false
     --no-enable-extensible-kv-cache
     --reasoning-parser qwen4
@@ -193,9 +198,36 @@ PY
     --enable-prompt-tokens-details
     --per-request-spec-decode-metrics detailed
     --additional-config "$ADDITIONAL_CONFIG"
-    --speculative-config "$SPEC_JSON"
     --compilation-config "$CUDAGRAPH_CONFIG"
   )
+
+  if [[ -n "$QUANTIZATION" && "$QUANTIZATION" != "none" ]]; then
+    VLLM_ARGS+=(--quantization "$QUANTIZATION")
+  fi
+
+  if [[ "$SPEC_METHOD" != "none" ]]; then
+    SPEC_JSON=$("$PYTHON_BIN" - "$SPEC_METHOD" "$SPEC_TOKENS" "$DRAFT_DIR" "$DRAFT_ATTN_BACKEND" "$DRAFT_KV_DTYPE" "$DRAFT_SAMPLE_METHOD" "${DISABLE_PADDED_DRAFTER:-0}" "${USE_LOCAL_ARGMAX:-0}" "${DRAFT_TP_SIZE:-}" <<'PY'
+import json, sys
+method, toks, model, backend, kv, sample, dis_pad, local_argmax, draft_tp = sys.argv[1:]
+cfg = {
+    "method": method,
+    "num_speculative_tokens": int(toks),
+    "model": model,
+    "attention_backend": backend,
+    "kv_cache_dtype": kv,
+    "draft_sample_method": sample,
+}
+if dis_pad == "1":
+    cfg["disable_padded_drafter_batch"] = True
+if local_argmax == "1":
+    cfg["use_local_argmax_reduction"] = True
+if draft_tp:
+    cfg["draft_tensor_parallel_size"] = int(draft_tp)
+print(json.dumps(cfg, separators=(",", ":")))
+PY
+)
+    VLLM_ARGS+=(--speculative-config "$SPEC_JSON")
+  fi
 
   if [[ "$PLE_PLACEMENT" == "ram" ]]; then
     VLLM_ARGS+=(--engram-config '{"cpu_offload":true,"disk_offload":false}')
@@ -229,7 +261,7 @@ PY
     VLLM_ARGS+=("${extra_arr[@]}")
   fi
 
-  echo "[serve_qwen4] Starting $CONTAINER_NAME on GPUs=$GPU_DEVICES ($gpu_uuids), PLE=$PLE_PLACEMENT, image=$DOCKER_IMAGE" | tee -a "$LOG_FILE"
+  echo "[serve_qwen4] Starting $CONTAINER_NAME on GPUs=$GPU_DEVICES ($gpu_uuids), TP=$TP_SIZE, PLE=$PLE_PLACEMENT, image=$DOCKER_IMAGE" | tee -a "$LOG_FILE"
   echo "[serve_qwen4] VLLM_ARGS: ${VLLM_ARGS[*]}" >> "$LOG_FILE"
 
   "$DOCKER_BIN" run -d "${DOCKER_OPTS[@]}" "$DOCKER_IMAGE" "${VLLM_ARGS[@]}" >> "$LOG_FILE" 2>&1
@@ -260,7 +292,7 @@ PY
       if [[ "$PLE_PLACEMENT" == "ssd" && "${WARM_PLE_PAGECACHE:-1}" == "1" ]]; then
         "$PYTHON_BIN" "$ROOT/tools/warm_ple_pagecache.py" \
           --model-dir "$MODEL_DIR" \
-          --draft-dir "$DRAFT_DIR" | tee -a "$LOG_FILE" || true
+          ${DRAFT_DIR:+--draft-dir "$DRAFT_DIR"} | tee -a "$LOG_FILE" || true
       fi
       return 0
     fi

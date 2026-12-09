@@ -38,6 +38,18 @@ To re-warm the PLE Linux Page Cache online without restarting the server (for ex
 ./tools/serve_qwen4_2x2080ti.sh warm-ple qwen4_2x2080ti.env
 ```
 
+Run the zero-dependency benchmark and acceptance suite (pure Python 3 standard library, no extra packages needed):
+
+```bash
+# Quick ~1-2 min check: S4K, real coding C4K, Chinese zh_4k, B=4, vision/tool/thinking
+python3 tools/bench_qwen4.py --base-url http://127.0.0.1:8080/v1 --suite quick
+
+# Full suite: adds S32K, C32K, 64K/128K needle, B=2, 6K prefix cache
+python3 tools/bench_qwen4.py --base-url http://127.0.0.1:8080/v1 --suite full --output bench_result.json
+```
+
+If you prefer the upstream interactive `./launcher.sh`, point `VLLM_DOCKER_IMAGE=vllm-2080ti-qwen4-tp2-opt:v0.3.5-post2` and optionally export tuning overrides (for example `VLLM_QWEN4_SM75_GDN_WARPS=8 VLLM_QWEN4_SM75_GDN_DECODE_BV=8 VLLM_QWEN4_SM75_GDN_DECODE_WARPS=2 VLLM_DFLASH2_PRUNED_VOCAB_MODE=147k VLLM_SM75_QSA_INDEXER_MIN_SEQ=8192`). `tools/docker_runtime.sh` forwards all `VLLM_*` overrides and defaults `VLLM_QWEN4_SM75_FUSED_FRAGMENTS=1` when `QWEN4_SM75_TUNING=1`.
+
 ## 3. Summary Of Optimizations Added In This Fork
 
 ### 3.1 Integrated Upstream PR #292 (`@cghgoe`, rev `933d945a`)

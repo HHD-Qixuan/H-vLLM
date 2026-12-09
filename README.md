@@ -1,9 +1,63 @@
 <!-- markdownlint-disable MD001 MD041 -->
-# ⚡ vLLM 2080 Ti Definitive Edition
-
-![vLLM 2080 Ti Definitive Edition cover](docs/assets/vllm-2080ti-definitive-title.jpeg)
+# ⚡ vLLM 2080 Ti Definitive Edition (Qwen4 SM75 TP2 Optimization Fork)
 
 Language: English | [简体中文](README.zh-CN.md)
+
+> **Derivative Fork (`HHD-Qixuan/vLLM-2080Ti-Definitive`)**: Based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.5-post2`) and upstream [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating upstream PR #292 (`@cghgoe`, rev `933d945a`) plus target-lossless optimizations validated on `2x RTX 2080 Ti 22GB (TP2, NVLink, 165 W, 32 GiB RAM)`. All upstream licenses and attributions are preserved below.
+
+## Fork Optimizations At A Glance (`Qwen4-35B-A3B-NVFP4 + DFlash2`)
+
+| Benchmark (`2x 2080 Ti 22GB`, `FP8 KV`, `165 W`) | Cold Baseline (`v0.3.5-post1`, `batch=2048`) | This Fork (`248k` full vocab) | This Fork (`147k` draft vocab) | Gain (`147k` vs Baseline) |
+| --- | ---: | ---: | ---: | ---: |
+| Synthetic `4K/128` (`AL=8`) PP / TG | `2623 / 393.1` (`20.19 ms`) | `5660 / 425.5` (`18.66 ms`) | `5458 / 437.1` (`18.16 ms`) | `+108.1% PP` / `+11.2% TG` |
+| Synthetic `32K/512` (`AL=8`) PP / TG | `1928 / 353.8` (`22.57 ms`) | `5074 / 434.0` (`18.40 ms`) | `5137 / 444.0` (`17.98 ms`) | `+166.4% PP` / `+25.5% TG` |
+| Real Coding `4K/512` PP / TG | `2492 / 214.6` (`21.1 ms`) | `5059 / 245.3` (`19.21 ms`) | `5018 / 252.3` (`19.02 ms`, `AL=4.85`) | `+101.4% PP` / `+17.6% TG` |
+| Real Coding `32K/512` PP / TG | `2089 / 193.7` (`23.3 ms`) | `4975 / 228.8` (`19.26 ms`) | `4971 / 220.6` (`18.99 ms`) | `+138.0% PP` / `-18.5% ms/step` |
+| Real Coding `64K / 128K` Needle | - | `4832/209` · `4564/211` PASS | `4832/219` · `4580/194` PASS | Exact needle PASS |
+| Real Chinese `zh_4k` (`4K/512`) | - | `4963 / 121.5` (`AL=2.44`) | `4979 / 141.6` (`AL=2.71`) | `+16.5% TG` vs `248k` |
+| Concurrent `B=4` Coding `4K/256` | `1858 / 176.5` (`44.1/req`) | `4998 / 371.1` (`92.8/req`) | `5022 / 382.6` (`95.7/req`) | `+170.3% PP` / `+116.8% TG` |
+
+### Key Changes Added On Top Of `v0.3.5-post2`
+
+1. **Upstream PR #292 (`@cghgoe`, rev `933d945a`)**: Native SM75 WMMA paged QSA decode indexer + capture-safe FP8 LUT warmup enabling WMMA QSA attention inside decode CUDA graphs (`B=4 TG +40.7%`).
+2. **Zero-Syscall Shared `mmap` + OpenMP PLE Gather & PageCache Warmer**: Portable C++ extension (`-O3 -fopenmp`, no CPU-specific flags) sharing one read-only OS PageCache copy across TP workers (`76x-194x` lower staging latency, `-0.40 ms/step`, byte-identical to `preadv`), paired with `tools/warm_ple_pagecache.py` so `32 GiB RAM` hosts keep `~91-94%` of the `19.1 GiB` PLE table in RAM with zero OOM.
+3. **TP2 SM75 GDN Decode Unlock (`fused_sigmoid_gating.py`)**: Unlocks SM75 decode tuning for TP2 `(H=8, HV=16)` and concurrent batches (`B>=1`) with tunable `BV/STAGES/WARPS` (`BV=8, WARPS=2` recommended on 68-72 SM GPUs).
+4. **Opt-In Balanced-TP Pruned Draft `lm_head` (`VLLM_DFLASH2_PRUNED_VOCAB_MODE`)**: Default `off`; setting `147k` prunes ONLY the DFlash2 draft projection (retaining `100%` CJK + `99.6%` code + all 276 control tokens, divisible by `TP=1/2/4/8`) while keeping target verification mathematically exact over the full `248,320` vocabulary.
+5. **Configurable QSA Prefill Indexer Threshold (`VLLM_SM75_QSA_INDEXER_MIN_SEQ=8192`)** + `tools/docker_runtime.sh` integration (honors user `VLLM_QWEN4_SM75_GDN_WARPS` and enables `VLLM_QWEN4_SM75_FUSED_FRAGMENTS=1` by default when using `./launcher.sh`).
+
+### Hardware And Environment Generality
+
+| Component | Portability Scope | Notes For Other Hardware |
+| --- | --- | --- |
+| Overlay Dockerfile (`Dockerfile.qwen4-tp2-overlay`) | Any Linux x86-64 SM75 host (`v0.3.5-post2` or `v0.3.5-post1`) | Compiles portable baseline x86-64 (`-O3 -fopenmp`); auto-applies `v0.3.5-post2` deltas if base is `v0.3.5-post1` |
+| PLE `mmap` + `warm_ple_pagecache.py` | Any host RAM (`32 GiB` or `>=64 GiB`) and CPU core count | `PLE_PLACEMENT=auto` selects `ssd` + PageCache warm on `<56 GiB` RAM, `ram` on `>=56 GiB` RAM; threads auto-scale to `min(8, cores/2)` |
+| GDN decode unlock + PR #292 + PR #293 | `2x 2080 Ti`, `2x TITAN RTX`, `2x RTX 6000 / T40`, `2x T10`, `4x T10` | Works with both `./launcher.sh` and `tools/serve_qwen4_2x2080ti.sh`; on 16 GiB cards (`2x T10`) lower `MAX_BATCHED_TOKENS=4096` and `SPARSE_INDEXER_MAX_LOGITS_MB=32`; on `TP=4` try `GDN_DECODE_BV=16 WARPS=4` |
+| Pruned draft vocab (`147k`) | Qwen4 (`vocab=248,320`), `TP=1/2/4/8` | Default `off`; automatically skipped on non-248,320 models; keep `off` for JP/KR/RU/AR workloads |
+| FlashInfer PCIe IPC AllReduce | NVLink & PCIe P2P systems | On non-P2P hosts set `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0` and pass `--disable-custom-all-reduce` (or use `./launcher.sh` which auto-falls back) |
+
+### 3-Step Quick Start And Reproducible Benchmark
+
+```bash
+# 1. Build the ~1-minute incremental overlay on top of upstream v0.3.5-post2 (or pass BASE_IMAGE=...:v0.3.5-post1)
+docker build --platform linux/amd64 \
+  -f docker/sm75/Dockerfile.qwen4-tp2-overlay \
+  -t vllm-2080ti-qwen4-tp2-opt:v0.3.5-post2 .
+
+# 2. Configure local paths (MODEL_DIR, DRAFT_DIR, GPU_DEVICES) and start the server
+cp tools/qwen4_2x2080ti_opt.env.example qwen4_2x2080ti.env
+./tools/serve_qwen4_2x2080ti.sh start qwen4_2x2080ti.env
+
+# 3. Run the zero-dependency benchmark suite (pure Python 3 stdlib; --suite smoke | quick | full)
+python3 tools/bench_qwen4.py --base-url http://127.0.0.1:8080/v1 --suite quick
+```
+
+Full ablation log (including reverted negative results) and detailed tuning guide: [docs/qwen4-2x2080ti-tp2-optimization.md](docs/qwen4-2x2080ti-tp2-optimization.md) · [简体中文详解](docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md).
+
+---
+
+## Upstream `vLLM 2080 Ti Definitive Edition` Documentation
+
+![vLLM 2080 Ti Definitive Edition cover](docs/assets/vllm-2080ti-definitive-title.jpeg)
 
 The definitive vLLM inference runtime for dual RTX 2080 Ti and other SM75 GPUs,
 including Tesla T10/T40/T4, TITAN RTX, and Quadro RTX 6000/8000.
@@ -27,8 +81,6 @@ and hardware profiles.
 Starting with 0.3.x, deployments use Docker. Native builds are available in the [0.2.x release](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/tag/v0.2.2-post3).
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
-
-> **Derivative Fork Notice (`HHD-Qixuan/vLLM-2080Ti-Definitive`)**: This fork is based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.5-post2`) and integrates upstream PR #292 (`@cghgoe`, rev `933d945a`) plus lossless-to-target `2x RTX 2080 Ti 22GB (TP2, 32 GiB RAM)` optimizations for `Qwen4-35B-A3B-NVFP4 + DFlash2` (zero-syscall `mmap` + OpenMP PLE gather, PLE PageCache warmer, TP2 GDN decode unlock, opt-in `147k` balanced-TP2 pruned draft vocab, QSA prefill indexer `MIN_SEQ`, and a ~1-minute incremental overlay Dockerfile). See [docs/qwen4-2x2080ti-tp2-optimization.md](docs/qwen4-2x2080ti-tp2-optimization.md) for quick start, scripts, and full acceptance benchmarks.
 
 ## 💡 Primary GPU Architecture
 

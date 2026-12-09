@@ -38,6 +38,18 @@ cp tools/qwen4_2x2080ti_opt.env.example qwen4_2x2080ti.env
 ./tools/serve_qwen4_2x2080ti.sh warm-ple qwen4_2x2080ti.env
 ```
 
+运行零依赖测速与验收脚本（仅使用 Python 3 标准库，无需 `pip install` 任何依赖）：
+
+```bash
+# 约 1-2 分钟快速实测：S4K、真实代码 C4K、中文 zh_4k、B=4 并发与视觉/工具/思考检查
+python3 tools/bench_qwen4.py --base-url http://127.0.0.1:8080/v1 --suite quick
+
+# 完整实测：追加 S32K、C32K、64K/128K 捞针、B=2 并发与 6K 前缀缓存
+python3 tools/bench_qwen4.py --base-url http://127.0.0.1:8080/v1 --suite full --output bench_result.json
+```
+
+若习惯使用上游交互式 `./launcher.sh`，只需设置 `VLLM_DOCKER_IMAGE=vllm-2080ti-qwen4-tp2-opt:v0.3.5-post2`，并按需透传调优变量（例如 `VLLM_QWEN4_SM75_GDN_WARPS=8 VLLM_QWEN4_SM75_GDN_DECODE_BV=8 VLLM_QWEN4_SM75_GDN_DECODE_WARPS=2 VLLM_DFLASH2_PRUNED_VOCAB_MODE=147k VLLM_SM75_QSA_INDEXER_MIN_SEQ=8192`）。`tools/docker_runtime.sh` 已支持透传全部 `VLLM_*` 覆盖项，并在 `QWEN4_SM75_TUNING=1` 时默认开启 `VLLM_QWEN4_SM75_FUSED_FRAGMENTS=1`。
+
 ## 3. 本分支新增与集成的优化点
 
 ### 3.1 集成上游 PR #292（`@cghgoe`，rev `933d945a`）

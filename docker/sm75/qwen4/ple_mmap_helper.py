@@ -64,10 +64,14 @@ def ple_mmap_enabled() -> bool:
 
 
 def ple_mmap_threads() -> int:
+    default_threads = min(8, max(1, (os.cpu_count() or 8) // 2))
+    raw = os.environ.get("VLLM_QWEN4_PLE_MMAP_THREADS", "").strip()
+    if not raw:
+        return default_threads
     try:
-        return max(1, int(os.environ.get("VLLM_QWEN4_PLE_MMAP_THREADS", "8")))
+        return max(1, int(raw))
     except ValueError:
-        return 8
+        return default_threads
 
 
 def ple_mmap_open(fd: int) -> tuple[int, int]:
