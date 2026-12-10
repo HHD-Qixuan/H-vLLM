@@ -196,7 +196,6 @@ start_srv() {
     --tool-call-parser qwen4
     --enable-auto-tool-choice
     --enable-prompt-tokens-details
-    --per-request-spec-decode-metrics detailed
     --additional-config "$ADDITIONAL_CONFIG"
     --compilation-config "$CUDAGRAPH_CONFIG"
   )
@@ -226,7 +225,7 @@ if draft_tp:
 print(json.dumps(cfg, separators=(",", ":")))
 PY
 )
-    VLLM_ARGS+=(--speculative-config "$SPEC_JSON")
+    VLLM_ARGS+=(--per-request-spec-decode-metrics detailed --speculative-config "$SPEC_JSON")
   fi
 
   if [[ "$PLE_PLACEMENT" == "ram" ]]; then
