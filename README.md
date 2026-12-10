@@ -1,5 +1,5 @@
 <!-- markdownlint-disable MD001 MD041 -->
-# vLLM 2080 Ti Definitive（双卡 2080 Ti 22G · Qwen4 专用深度无损版）
+# vLLM-Qwen4-2080Ti-Fast（双卡 2080 Ti 22G · Qwen4 极速无损版）
 
 [English](README.en.md) | [详细技术原理、KL 校验与回退记录](docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md) | [更新日志](CHANGELOG.md)
 
@@ -72,8 +72,8 @@
 直接基于上游已发布的 `v0.3.5-post4` 预构建镜像打补丁并编译 SM75 CUDA 核（无需从头编 vLLM）：
 
 ```bash
-git clone -b 0.3.x https://github.com/HHD-Qixuan/vLLM-2080Ti-Definitive.git
-cd vLLM-2080Ti-Definitive
+git clone -b 0.3.x https://github.com/HHD-Qixuan/vLLM-Qwen4-2080Ti-Fast.git
+cd vLLM-Qwen4-2080Ti-Fast
 
 docker build --platform linux/amd64 \
   -f docker/sm75/Dockerfile.qwen4-tp2-overlay \

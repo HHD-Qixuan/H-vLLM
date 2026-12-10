@@ -1,5 +1,5 @@
 <!-- markdownlint-disable MD001 MD041 -->
-# vLLM 2080 Ti Definitive (Dual RTX 2080 Ti 22GB · Qwen4 Dedicated Lossless Fork)
+# vLLM-Qwen4-2080Ti-Fast (Dual RTX 2080 Ti 22GB · Qwen4 Lossless Fast Fork)
 
 [简体中文（默认首页）](README.md) | [Detailed Technical Notes, KL Audit & Reverts](docs/qwen4-2x2080ti-tp2-optimization.md) | [Changelog](CHANGELOG.md)
 
@@ -63,8 +63,8 @@ Download weights:
 - Draft (`~790 MB`): `RadixArk/Qwen4-35B-A3B-Dflash2`
 
 ```bash
-git clone -b 0.3.x https://github.com/HHD-Qixuan/vLLM-2080Ti-Definitive.git
-cd vLLM-2080Ti-Definitive
+git clone -b 0.3.x https://github.com/HHD-Qixuan/vLLM-Qwen4-2080Ti-Fast.git
+cd vLLM-Qwen4-2080Ti-Fast
 
 # 1. Build ~1.5-min overlay directly on upstream v0.3.5-post4
 docker build --platform linux/amd64 \
