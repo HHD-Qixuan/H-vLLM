@@ -133,6 +133,25 @@ python3 tools/bench_qwen4.py --base-url http://127.0.0.1:8080/v1 --suite quick
 
 ---
 
-## 致谢与许可证
+## 致谢、参考项目与许可证
 
-本仓库是基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`github.com/weicj`）与上游 [vLLM](https://github.com/vllm-project/vllm) 的硬件定向派生版本，遵循 Apache-2.0 与 MIT 许可证（详见 [LICENSE](LICENSE) 与 `licenses/`）。感谢 `weicj`、`@cghgoe`（PR #292 / #293）、[FlashInfer](https://github.com/flashinfer-ai/flashinfer)、[QwenLM/FlashQLA](https://github.com/QwenLM/FlashQLA) 与 [weicj/FlashQLA-SM70-SM75](https://github.com/weicj/FlashQLA-SM70-SM75) 等上游贡献者。
+本项目遵循 Apache-2.0 与 MIT 许可证（详见 [LICENSE](LICENSE) 与 `licenses/`），完整保留全部上游版权声明。本仓库的实现与优化建立在以下开源项目、贡献者与公开技术思路之上：
+
+### 1. 直接上游与社区贡献者
+- **[`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)**（作者 `weicj`）：本仓库的直接派生上游，提供 Turing SM75 Docker 运行时、`v0.3.5-post4` 基线补丁、Qwen4 适配层与启动工具链。
+- **[`vLLM`](https://github.com/vllm-project/vllm)**（`v0.34.0`）：底层推理引擎、调度器与模型执行框架。
+- **`@cghgoe`**：贡献上游 [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292)（SM75 WMMA QSA 解码索引器与 Paged WMMA 解码核）、[PR #293](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/293)（SM75 GDN 融合片段核）及 [PR #290](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/290)（ModelOpt FP8 权重加载修复）。
+- **`@jemitoburt`**：贡献上游 [PR #286](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/286)（SM75 NVFP4 Marlin MoE FP16 溢出修复与 RTX 2080 Ti 实测验证）。
+- **`@Arondight`**：贡献上游 [PR #280](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/280)（上游 GHCR 预构建 SM75 镜像发布工作流）。
+
+### 2. 模型与算子库依赖
+- **Qwen 团队（Alibaba Qwen）**：Qwen4-35B-A3B 架构及 [`QwenLM/FlashQLA`](https://github.com/QwenLM/FlashQLA) 线性注意力算子。
+- **RadixArk**：提供量化主模型 [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) 与块级投机解码草稿模型 [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)。
+- **[`FlashInfer`](https://github.com/flashinfer-ai/flashinfer)**：注意力与通信基础设施；本仓库 TP2 NVLink IPC 融合核的带内 `+0.0 -> -0.0` 无原子哨兵同步方式参考了 FlashInfer 的 PCIe IPC 设计。
+- **[`weicj/FlashQLA-SM70-SM75`](https://github.com/weicj/FlashQLA-SM70-SM75)**：面向 SM70/SM75 架构的 Qwen GDN Prefill 算子适配。
+- **[`fla-org/flash-linear-attention`](https://github.com/fla-org/flash-linear-attention)**（MIT 许可，见 `licenses/flash-linear-attention-LICENSE`）：Gated DeltaNet 线性注意力基础实现。
+- **Marlin / Humming / CUTLASS / Triton**：本仓库原生 SM75 NVFP4 MoE 核直接原地消费 Marlin 重排后的 NVFP4 权重与 `S0E5M3` 缩放因子布局；上游同步包含 Humming NVFP4 兼容支持。
+
+### 3. 技术思路参考
+- **无损浮点权重压缩研究（DFloat11 / NeuZip / ZipServ）**：本仓库 0-ULP 定长 12-bit 权重压缩格式 `FP16-NF12`（固定 12-bit 超原子加紧凑逃逸表）受浮点权重指数无损压缩研究启发，并结合 Turing SM75 寄存器直连 MMA 特征对比变长位流方案（ZipServ 风格）后定型为定长零分支实现。
+- **块级与后缀投机解码**：主加速路径基于 DFlash2 块级投机解码，可选零同步 GPU 后缀混合开关参考后缀匹配投机解码思路。

@@ -100,6 +100,25 @@ python3 tools/bench_qwen4.py --base-url http://127.0.0.1:8080/v1 --suite quick
 
 ---
 
-## Attribution & License
+## Acknowledgments, References & Licenses
 
-Derived from [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`github.com/weicj`) and upstream [vLLM](https://github.com/vllm-project/vllm) under Apache-2.0 and MIT licenses (see [LICENSE](LICENSE) and `licenses/`). Credits to `weicj`, `@cghgoe` (PR #292 / #293), [FlashInfer](https://github.com/flashinfer-ai/flashinfer), [QwenLM/FlashQLA](https://github.com/QwenLM/FlashQLA), and [weicj/FlashQLA-SM70-SM75](https://github.com/weicj/FlashQLA-SM70-SM75).
+This repository is licensed under Apache-2.0 and MIT (see [LICENSE](LICENSE) and `licenses/`), preserving all upstream copyright notices. Its implementation builds directly on or draws technical inspiration from the following projects, contributors, and methods:
+
+### 1. Direct Upstream & Community Contributors
+- **[`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)** (`weicj`): Direct upstream fork providing the Turing SM75 Docker runtime, `v0.3.5-post4` baseline patches, Qwen4 integration, and launch tooling.
+- **[`vLLM`](https://github.com/vllm-project/vllm)** (`v0.34.0`): Base inference engine, scheduler, and model execution framework.
+- **`@cghgoe`**: Upstream [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292) (SM75 WMMA QSA decode indexer and paged WMMA decode), [PR #293](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/293) (SM75 fused GDN fragment kernels), and [PR #290](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/290) (ModelOpt FP8 loading fix).
+- **`@jemitoburt`**: Upstream [PR #286](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/286) (SM75 NVFP4 Marlin MoE FP16 overflow fix and RTX 2080 Ti validation).
+- **`@Arondight`**: Upstream [PR #280](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/280) (upstream GHCR prebuilt SM75 image publishing workflow).
+
+### 2. Models & Kernel Libraries
+- **Alibaba Qwen Team**: Qwen4-35B-A3B architecture and [`QwenLM/FlashQLA`](https://github.com/QwenLM/FlashQLA).
+- **RadixArk**: Quantized target checkpoint [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and block speculative draft model [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
+- **[`FlashInfer`](https://github.com/flashinfer-ai/flashinfer)**: Attention and communication stack; the lock-free in-band `+0.0 -> -0.0` sentinel used in our TP2 NVLink IPC fused kernels follows FlashInfer's PCIe IPC synchronization pattern.
+- **[`weicj/FlashQLA-SM70-SM75`](https://github.com/weicj/FlashQLA-SM70-SM75)**: SM70/SM75 adaptation for Qwen GDN prefill kernels.
+- **[`fla-org/flash-linear-attention`](https://github.com/fla-org/flash-linear-attention)** (MIT license, see `licenses/flash-linear-attention-LICENSE`): Base Triton Gated DeltaNet implementation.
+- **Marlin / Humming / CUTLASS / Triton**: Our native SM75 NVFP4 MoE kernels consume Marlin-repacked NVFP4 weights and `S0E5M3` scales in-place; upstream sync retains Humming NVFP4 compatibility.
+
+### 3. Method References
+- **Lossless Floating-Point Weight Compression (DFloat11 / NeuZip / ZipServ)**: Our 0-ULP fixed-width 12-bit format `FP16-NF12` (fixed 12-bit super-atoms plus compact escape table) was inspired by exponent-entropy lossless weight compression work and tailored for branchless register-to-MMA feeding on Turing SM75 after ablating variable-length bitstream designs (ZipServ-style).
+- **Block & Suffix Speculative Decoding**: Built on DFlash2 block drafting, with an opt-in zero-sync GPU suffix-blend toggle inspired by suffix-matching speculative decoding.
