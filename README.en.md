@@ -1,5 +1,5 @@
 <!-- markdownlint-disable MD001 MD041 -->
-# vLLM-Qwen4-2080Ti-Fast (Dual RTX 2080 Ti 22GB · Qwen4 Lossless Fast Fork)
+# vLLM-Qwen4-2080Ti-Extreme (Dual RTX 2080 Ti 22GB · Qwen4 Lossless Extreme Fork)
 
 [简体中文（默认首页）](README.md) | [Detailed Technical Notes, KL Audit & Reverts](docs/qwen4-2x2080ti-tp2-optimization.md) | [Changelog](CHANGELOG.md)
 
@@ -20,7 +20,6 @@ Identical host and hardware: `2x RTX 2080 Ti 22GB` (SM75, NVLink NV2, TP2, `250 
 | Real Coding 4K in / 512 out | `5550.0` / `226.93 tok/s` (`19.41 ms`) | `5593.1` / `378.77 tok/s` (`12.85 ms`, `AL=4.91`) | `+66.9%` |
 | Real Coding 32K in / 512 out | `5326.8` / `228.68 tok/s` (`19.77 ms`) | `5755.3` / `351.78 tok/s` (`12.74 ms`, `AL=4.49`) | `+53.8%` |
 | Chinese Tech 4K in / 512 out | `5759.3` / `144.66 tok/s` (`19.20 ms`) | `5673.3` / `200.93 tok/s` (`12.59 ms`, `AL=2.55`)* | `+38.9%` |
-| Concurrent B=4 Coding (4K / 256) | `5360.3` / `264.27 tok/s` (`67.10 ms`, `66.1`/req) | `5764.7` / `455.59 tok/s` (`38.75 ms`, `113.9`/req) | `+72.4%` |
 
 `*` Per-step latency dropped from `19.20 ms` to `12.59 ms` (`-34.4%` step time, `+52.5%` raw step throughput); mean acceptance length `AL` varied from `2.79` to `2.55` on this run due to greedy near-tie branching (an identical-kernel run at `AL=2.81` measured `223.98 tok/s` at `12.54 ms/step`).
 
@@ -33,7 +32,6 @@ Identical host and hardware: `2x RTX 2080 Ti 22GB` (SM75, NVLink NV2, TP2, `250 
 | Real Coding 4K / 512 | `3064.6`** / `86.09 tok/s` (`11.62 ms`) | `5445.2` / `147.04 tok/s` (`6.80 ms`) | `+70.8%` |
 | Real Coding 32K / 512 | `5239.9` / `85.22 tok/s` (`11.73 ms`) | `5698.3` / `145.82 tok/s` (`6.86 ms`) | `+71.1%` |
 | Chinese Tech 4K / 512 | `5744.1` / `86.06 tok/s` (`11.62 ms`) | `5479.1` / `146.70 tok/s` (`6.82 ms`) | `+70.5%` |
-| Concurrent B=4 (4K / 256) | `5565.3` / `216.48 tok/s` (`54.1`/req) | `5970.0` / `323.77 tok/s` (`80.9`/req) | `+49.6%` |
 
 `**` Upstream's default `MAX_BATCHED_TOKENS=4096` split the 4,119-token coding prompt into 2 chunks plus cold chat-4K Triton JIT.
 
@@ -45,6 +43,16 @@ Identical host and hardware: `2x RTX 2080 Ti 22GB` (SM75, NVLink NV2, TP2, `250 
   - Speculative equivalence (`T=8` vs `T=1` within `v0.3.5-post4-opt3`): `kl_code` `16/16` (`step0_kl = 1.59e-6`, `mean_kl = 3.36e-4`), `kl_zh` `16/16` (`step0_kl = 0.00`, `mean_kl = 1.10e-4`), `kl_en` `7/16` (`step0_kl = 0.00`, `mean_kl = 8.11e-4`), tighter than upstream's own `T=8` vs `T=1` (`kl_en` `7/16` `mean_kl = 4.74e-3`, `kl_zh` `step0_kl = 5.12e-3`).
 - **Functional acceptance**: Thinking mode (`reasoning-parser qwen4`) PASS (`86.25`), tool calling (`tool-call-parser qwen4`) PASS, true >64K needle retrieval (`66,752` prompt tokens) PASS (`12.29 s`, ~`5431.8 tok/s` end-to-end).
 - **Explicit VRAM tradeoff**: Because of `MAX_BATCHED_TOKENS=8192`, per-stream NF12 prefill scratch, and async PLE buffers, available KV cache is `T=8: 5.31 GiB / 685,730 tokens` (`2.62x` at 262K) and `T=1: 6.46 GiB / 1,080,869 tokens` (`4.12x` at 262K), compared with upstream `4096`-chunk defaults (`6.40 GiB / 841,791` and `7.48 GiB / 1,251,832`).
+
+## Current Scope & Pending Optimizations
+
+This project prioritizes **strictly lossless output quality** while pushing Qwen4 inference speed on `2x RTX 2080 Ti 22GB` to the physical limit:
+
+- **Current focus**: Single-stream **decode** latency and throughput (`T=1` pure target decode and `T=8` DFlash2 speculative decode).
+- **Planned / not yet optimized**:
+  1. **Prefill optimization**: Dedicated prefill kernel and pipeline optimization has not been performed yet (current prefill matches or modestly improves on upstream) and is on the roadmap.
+  2. **Multi-concurrency optimization**: High-concurrency batching and scheduling have not been specifically optimized yet (concurrent rows are omitted from the benchmark tables above for this reason) and are on the roadmap.
+  3. **Additional quantization & Qwen4 variants**: Evaluating additional high-fidelity quantization options and Qwen4 variants.
 
 ## Release History
 
@@ -63,8 +71,8 @@ Download weights:
 - Draft (`~790 MB`): `RadixArk/Qwen4-35B-A3B-Dflash2`
 
 ```bash
-git clone -b 0.3.x https://github.com/HHD-Qixuan/vLLM-Qwen4-2080Ti-Fast.git
-cd vLLM-Qwen4-2080Ti-Fast
+git clone -b 0.3.x https://github.com/HHD-Qixuan/vLLM-Qwen4-2080Ti-Extreme.git
+cd vLLM-Qwen4-2080Ti-Extreme
 
 # 1. Build ~1.5-min overlay directly on upstream v0.3.5-post4
 docker build --platform linux/amd64 \

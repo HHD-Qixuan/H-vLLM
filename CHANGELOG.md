@@ -8,7 +8,7 @@ This changelog tracks releases of vLLM 2080 Ti Definitive Edition separately fro
 - Adds lean zero-spill SM75 native CUDA GDN decode + fused Gated RMSNorm (`sm75_gdn_decode.cu`, `2x4=8 CS`, strided hybrid KV support, hitting 98% HBM ceiling).
 - Adds single-stream `M=1` fused `Router+TopK+SharedGateUp` (0-ULP), `M=2..4` 1-barrier SMEM Router, and `M=2..8` multi-stream Shared+MoE overlap with inline router grouping and fused epilogue add.
 - Tunes SM75 QSA decode `num_splits=16` for `3 <= base_programs <= 24` (4x less FP32 partial HBM traffic) and conditional padding-only `output.zero_()`.
-- On `2x RTX 2080 Ti 22GB` (250 W, TP2, FP8 KV): `T=1` no-draft reaches `151.21 tok/s` (`6.61 ms`, `+70.0%` vs upstream `v0.3.5-post4`); `T=8` DFlash2 reaches `646.28 tok/s` (`S32K`, `12.35 ms`, `+56.1%`), `378.77 tok/s` (`C4K`, `+66.9%`), `351.78 tok/s` (`C32K`, `+53.8%`), `455.59 tok/s` (`B=4`, `+72.4%`).
+- On `2x RTX 2080 Ti 22GB` (250 W, TP2, FP8 KV, single-stream decode): `T=1` no-draft reaches `151.21 tok/s` (`6.61 ms`, `+70.0%` vs upstream `v0.3.5-post4`); `T=8` DFlash2 reaches `646.28 tok/s` (`S32K`, `12.35 ms`, `+56.1%`), `378.77 tok/s` (`C4K`, `+66.9%`), `351.78 tok/s` (`C32K`, `+53.8%`). Prefill and multi-concurrency optimizations remain planned for future releases.
 
 ## v0.3.5-post4-opt2 (Qwen4 2x RTX 2080 Ti Fork)
 

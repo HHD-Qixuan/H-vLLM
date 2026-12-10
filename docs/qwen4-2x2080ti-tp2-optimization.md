@@ -9,7 +9,7 @@ Built on upstream [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM
 - Hardware: `2x RTX 2080 Ti 22GB` (SM75, NVLink NV2, TP2, `250 W` power limit locked), `AMD EPYC 7302 16-Core`, `31.17 GiB` RAM.
 - Checkpoints: `RadixArk/Qwen4-35B-A3B-NVFP4` (including 19.1 GiB PLE table) + `RadixArk/Qwen4-35B-A3B-Dflash2`, FP8 KV, DFlash2 `K=7`.
 - Upstream baseline: Unmodified `weicj/vLLM-2080Ti-Definitive v0.3.5-post4` using upstream's `2x2080Ti 4x262K` defaults (`VLLM_SM75_PREFER_HUMMING=1`, `BLNHC`, `MAX_BATCHED_TOKENS=4096`, `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32`) with identical PLE PageCache warming.
-- Latest build (`v0.3.5-post4-opt3`): Immutable overlay built directly on `v0.3.5-post4` via `docker/sm75/Dockerfile.qwen4-tp2-overlay`, using `MOE_BACKEND=marlin` (enabling `sm75_nvfp4_moe_ext`), `NF12 all_dense + HC=1`, `147k` pruned draft head, and all Phase 1/2/3 lossless kernels.
+- Latest build (`v0.3.5-post4-opt3`): Immutable overlay built directly on `v0.3.5-post4` via `docker/sm75/Dockerfile.qwen4-tp2-overlay`, using `MOE_BACKEND=marlin` (enabling `sm75_nvfp4_moe_ext`), `NF12 all_dense + HC=1`, `147k` pruned draft head, and all Phase 1/2/3 lossless kernels. Current focus is single-stream decode optimization; dedicated prefill and multi-concurrency optimizations are planned for future iterations.
 
 ## 2. Upstream `v0.3.5-post4` vs Latest `v0.3.5-post4-opt3` Benchmarks
 
@@ -22,7 +22,6 @@ Built on upstream [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM
 | Real Coding 4K / 512 | `5550.0` / `226.93` / `19.41 ms` / `4.47` | `5593.1` / `378.77` / `12.85 ms` / `4.91` | `+66.9%` |
 | Real Coding 32K / 512 | `5326.8` / `228.68` / `19.77 ms` / `4.52` | `5755.3` / `351.78` / `12.74 ms` / `4.49` | `+53.8%` |
 | Chinese Tech 4K / 512 | `5759.3` / `144.66` / `19.20 ms` / `2.79` | `5673.3` / `200.93` / `12.59 ms` / `2.55` * | `+38.9%` |
-| Concurrent B=4 Coding (4K / 256) | `5360.3` / `264.27` / `67.10 ms` / `4.44` | `5764.7` / `455.59` / `38.75 ms` / `4.42` | `+72.4%` |
 | Available KV Pool | `6.40 GiB / 841,791 tokens` (`3.21x` @ 262K) | `5.31 GiB / 685,730 tokens` (`2.62x` @ 262K) | `-1.09 GiB` |
 
 `*` Per-step latency fell from `19.20 ms` to `12.59 ms` (`-34.4%`); natural greedy near-tie branching yielded `AL=2.55` in this run (an identical-kernel run at `AL=2.81` measured `223.98 tok/s` at `12.54 ms/step`).
@@ -36,7 +35,6 @@ Built on upstream [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM
 | Real Coding 4K / 512 | `3064.6` ** / `86.09` / `11.62 ms` | `5445.2` / `147.04` / `6.80 ms` | `+70.8%` |
 | Real Coding 32K / 512 | `5239.9` / `85.22` / `11.73 ms` | `5698.3` / `145.82` / `6.86 ms` | `+71.1%` |
 | Chinese Tech 4K / 512 | `5744.1` / `86.06` / `11.62 ms` | `5479.1` / `146.70` / `6.82 ms` | `+70.5%` |
-| Concurrent B=4 (4K / 256) | `5565.3` / `216.48` (`54.1`/req) | `5970.0` / `323.77` (`80.9`/req) | `+49.6%` |
 | Available KV Pool | `7.48 GiB / 1,251,832 tokens` (`4.78x` @ 262K) | `6.46 GiB / 1,080,869 tokens` (`4.12x` @ 262K) | `-1.02 GiB` |
 
 `**` Upstream's default `MAX_BATCHED_TOKENS=4096` split the 4,119-token coding prompt into 2 chunks plus cold chat-4K Triton JIT.

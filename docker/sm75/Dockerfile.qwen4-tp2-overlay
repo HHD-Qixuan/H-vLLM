@@ -14,8 +14,8 @@ USER root
 ARG BASE_IMAGE=ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post4
 ARG MAX_JOBS=4
 
-LABEL org.opencontainers.image.title="vLLM-Qwen4-2080Ti-Fast (Qwen4 2x2080Ti TP2 Lossless Overlay)" \
-      org.opencontainers.image.source="https://github.com/HHD-Qixuan/vLLM-Qwen4-2080Ti-Fast" \
+LABEL org.opencontainers.image.title="vLLM-Qwen4-2080Ti-Extreme (Qwen4 2x2080Ti TP2 Lossless Overlay)" \
+      org.opencontainers.image.source="https://github.com/HHD-Qixuan/vLLM-Qwen4-2080Ti-Extreme" \
       org.opencontainers.image.base.name="${BASE_IMAGE}" \
       org.opencontainers.image.licenses="Apache-2.0 AND MIT"
 
