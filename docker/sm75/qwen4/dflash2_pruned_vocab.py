@@ -78,6 +78,20 @@ class PrunedDraftLMHead:
         total_kept: int,
     ) -> None:
         self.local_weight = local_weight  # [N_local, H], fp16 contiguous on GPU
+        self._nf12_w = None
+        try:
+            from vllm.model_executor.layers.nf12_linear import (
+                encode_nf12,
+                get_nf12_mode,
+            )
+
+            if get_nf12_mode() in ("lm_head_only", "all_dense"):
+                enc = encode_nf12(local_weight, need_prefill_scratch=False)
+                if enc is not None:
+                    self._nf12_w = enc
+                    self.local_weight = None
+        except Exception:
+            pass
         self.local_d2t = local_d2t        # [N_local], int64 contiguous on GPU
         self.tp_size = tp_size
         self.scale = scale
@@ -161,7 +175,12 @@ class PrunedDraftLMHead:
     def get_top_k_tokens(
         self, hidden_states: torch.Tensor, k: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        local_logits = F.linear(hidden_states, self.local_weight)
+        if self._nf12_w is not None:
+            from vllm.model_executor.layers.nf12_linear import nf12_linear
+
+            local_logits = nf12_linear(hidden_states, self._nf12_w)
+        else:
+            local_logits = F.linear(hidden_states, self.local_weight)
         values, local_pos = _topk(local_logits, k)
         ids = self.local_d2t[local_pos]
         if self.tp_size > 1:

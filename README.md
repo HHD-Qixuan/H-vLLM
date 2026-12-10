@@ -1,41 +1,64 @@
 <!-- markdownlint-disable MD001 MD041 -->
-# vLLM 2080 Ti Definitive（Qwen4 双卡 2080 Ti 提速版）
+# vLLM 2080 Ti Definitive（Qwen4 双卡 2080 Ti 深度无损提速版）
 
-[English](README.en.md) | [详细说明与回退记录](docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md)
+[English](README.en.md) | [详细技术方案、全量消融与回退记录](docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md)
 
-基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`v0.3.5-post2`）和上游 [vLLM](https://github.com/vllm-project/vllm)（`v0.34.0`），合入 `@cghgoe` 的 [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292)（`933d945a`），针对双 2080 Ti 22G（TP2）跑 `Qwen4-35B-A3B-NVFP4 + DFlash2` 做了 5 项不损主模型精度的提速。原项目所有协议、署名和文档完整保留在下方。
+基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`v0.3.5-post2`）和上游 [vLLM](https://github.com/vllm-project/vllm)（`v0.34.0`），合入 `@cghgoe` 的 [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292)（`933d945a`），面向双 RTX 2080 Ti 22G（TP2）上的 `Qwen4-35B-A3B-NVFP4` 完成多路线严格无损优化（含 4 组原生 SM75 CUDA 核与 0-ULP `FP16-NF12` 无损权重压缩）。原项目所有许可证、署名和文档完整保留在下方。
 
 ## 实测速度（双 RTX 2080 Ti 22G，250W，NVLink，FP8 KV）
 
-| 测试场景 | 预填充速度（Prefill） | 生成速度（Decode） | 说明 |
-| --- | ---: | ---: | --- |
-| 合成 4K 输入 / 128 输出 | `6287 tok/s` | `467 tok/s` | 单步 `17.0 ms`（满接收） |
-| 合成 32K 输入 / 512 输出 | `6033 tok/s` | `470 tok/s` | 单步 `17.0 ms`（满接收） |
-| 真实代码 4K 输入 / 512 输出 | `5611 tok/s` | `223 tok/s` | 同机混跑 PLE 缓存 58%* |
-| 真实代码 32K 输入 / 512 输出 | `5861 tok/s` | `240 tok/s` | 平均接收 `4.74` token/步 |
-| 长文 64K 代码捞针 | `5715 tok/s` | `219 tok/s` | 首字 `11.5 s`，捞针命中 |
-| 长文 128K 代码捞针 | `5401 tok/s` | `241 tok/s` | 首字 `24.2 s`，捞针命中 |
-| 中文技术 4K 输入 / 512 输出 | `5693 tok/s` | `133 tok/s` | 同机混跑 PLE 缓存 58%* |
-| 2 并发代码（4K / 256） | `5591 tok/s` | `330 tok/s` | 单路 `165 tok/s`，总耗时 `2.69 s` |
-| 4 并发代码（4K / 256） | `5997 tok/s` | `431 tok/s` | 单路 `108 tok/s`，总耗时 `4.47 s` |
+默认配置开启 0-ULP `FP16-NF12`（`all_dense + HC=1`）；纯解码对比基线为已合入 PR #292 与 5 项初版优化的 `v0.3.5-post2` 镜像，所有改动均通过 0-ULP / FP64 校验、双模式 16 组贪心一致性校验、64K 大海捞针、思考解析与工具调用验收。
 
-测试环境：32G 宿主机内存，视觉、工具调用、思考模式、6K 前缀缓存全部通过；实测最高温度 67 C。`*` 测试时同机其他卡占用了一部分宿主机内存，PLE 页缓存只驻留了 58%，独享内存下 4K 代码和中文解码速度会更高。
+### 1. 开启 DFlash2 投机解码（`K=7`，`147k` 裁剪草稿头）
 
-## 改了什么（不损主模型精度）
+| 测试场景 | 预填充速度（Prefill） | 生成速度（Decode） | 单步耗时 / 平均接收 | 相对前版基线（Decode） |
+| --- | ---: | ---: | ---: | ---: |
+| 合成 4K 输入 / 128 输出 | `6230 tok/s` | `540.7 tok/s` | `14.68 ms` / `AL=8.00` | `465.5 -> 540.7`（`+16.2%`） |
+| 合成 32K 输入 / 512 输出 | `5912 tok/s` | `548.7 tok/s` | `14.55 ms` / `AL=8.00` | `471.8 -> 548.7`（`+16.3%`） |
+| 真实代码 4K 输入 / 512 输出 | `5646 tok/s` | `308.1 tok/s` | `15.36 ms` / `AL=4.73` | `278.3 -> 308.1`（`+10.7%`） |
+| 真实代码 32K 输入 / 512 输出 | `5806 tok/s` | `310.8 tok/s` | `15.22 ms` / `AL=4.75` | `258.1 -> 310.8`（`+20.4%`） |
+| 中文技术 4K 输入 / 512 输出 | `5694 tok/s` | `168.9 tok/s` | `15.05 ms` / `AL=2.54` | 单步 `17.66 -> 15.05 ms`（`-14.8%`） |
+| 4 并发代码（4K / 256） | `5832 tok/s` | `448.8 tok/s` | `40.03 ms` / `AL=4.51` | `431.0 -> 448.8`（单路 `112.2 tok/s`） |
 
-1. **合入 PR #292**：QSA 解码和索引改走 SM75 WMMA 核并进 CUDA Graph，4 并发解码提速 40%。
-2. **32G 内存稳跑 PLE**：19G 的 PLE 词表在 32G 内存上开 `cpu_offload` 会卡死；改用只读共享 `mmap` 替代原版 `preadv`（双卡共享一份页缓存、零额外内存，与原版逐字节一致），配合预热脚本 10 秒热进内存，解码每步少 0.4 ms。
-3. **放开双卡 GDN 解码优化**：原版把 SM75 GDN 解码写死只认 4 卡单并发，现放开双卡和多并发，双 2080 Ti 用 `BV=8, WARPS=2` 最快。
-4. **可选裁剪草稿词表（默认关闭）**：开 `147k` 只砍 DFlash2 草稿投影头，主模型完整 248k 词表验证完全不变；覆盖 100% 中文和 99.6% 代码，中英文都比全词表快。常用日/韩/俄/阿语设 `off` 即可。
-5. **补齐参数与脚本**：QSA 预填充索引阈值调到 `8192`；提供 1 分钟增量 Dockerfile、通用启动脚本和零依赖测速脚本，同时兼容原版 `./launcher.sh`。
+### 2. 关闭草稿，纯主模型解码（`T=1` 无草稿）
+
+| 测试场景 | 前版基线（Decode） | 零 PP 损失档（`NF12=off`） | NF12 全量档（`all_dense+HC=1`） | 相对前版基线提升 |
+| --- | ---: | ---: | ---: | ---: |
+| 短上下文（256 / 512） | `89.15 tok/s`（`11.22 ms`） | `101.99 tok/s`（`9.80 ms`） | `115.50 tok/s`（`8.66 ms`） | `+29.6%` |
+| 合成 4K / 512 | `88.36 tok/s` | `100.65 tok/s` | `113.91 tok/s`（`8.78 ms`） | `+28.9%` |
+| 真实代码 4K / 32K | `88.16 / 87.16 tok/s` | `99.65 / 99.34 tok/s` | `112.27 / 112.11 tok/s` | `+27.3% / +28.6%` |
+| 中文技术 4K / 512 | `87.82 tok/s` | `99.72 tok/s` | `112.42 tok/s`（`8.90 ms`） | `+28.0%` |
+| 4 并发无草稿（4K / 256） | `241.31 tok/s` | `262.33 tok/s` | `282.73 tok/s`（单路 `70.7`） | `+17.2%` |
+
+### 3. NF12 压缩 4 档无损切换（运行时环境变量，无需重编镜像）
+
+| 档位环境变量 | `T=1` 纯解码 | `T=8` 32K 满接收 | `T=8` 4K Prefill | `T=8` 4 并发单步 | 适用场景 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `VLLM_SM75_NF12_MODE=all_dense VLLM_SM75_NF12_HC=1`（默认示例） | `115.5 tok/s` | `548.7 tok/s` | `6230 tok/s`（`-5.4%`） | `40.03 ms` | 极致单并发解码、代码与长文交互 |
+| `VLLM_SM75_NF12_MODE=all_dense VLLM_SM75_NF12_HC=0` | `112.2 tok/s` | `537.4 tok/s` | `6557 tok/s`（`-0.5%`） | `40.39 ms` | 解码与 4K 预填充平衡 |
+| `VLLM_SM75_NF12_MODE=lm_head_only` | `104.6 tok/s` | `515.7 tok/s` | `6568 tok/s`（`0.0%`） | `38.89 ms` | 严格零 Prefill 损失，中高频多并发 |
+| `VLLM_SM75_NF12_MODE=off`（代码层默认，不影响其他模型） | `102.0 tok/s` | `503.2 tok/s` | `6589 tok/s`（基线） | `38.37 ms` | 关闭权重压缩，仅启用纯算子与通信优化 |
+
+说明：全量 `NF12` 在 32K Prefill 下基本无损（`5810 -> 5806 tok/s`，`-0.1%`），并释放约 `550 MiB/卡` 权重显存使 `T=8` 可用 KV 池回升至 `5.53 GiB / 706.5K tokens`（`T=1` 为 `6.68 GiB / 1.115M tokens`）；主要代价是 `4K` Prefill 相对 `NF12=off` 低 `5.4%–7.1%`（约多 `36–45 ms`），以及 `B=4 T=8`（`M=32`）单步多 `1.66 ms`。
+
+## 用到的核心技术方法（全部严格无损）
+
+1. **0-ULP 逐比特无损权重压缩 `FP16-NF12`（`nf12_sm75.cu`、`nf12_linear.py`）**：利用 BF16 转 FP16 权重的指数集中性，将 `lm_head`、GDN、QSA、共享专家、DFlash2 与 81 层 HC 稠密权重定长压缩为 12-bit（加极小逃逸表，真实逃逸率 `0.43%–1.82%`，压缩比约 `75.5%–76.8%`），逐比特可逆。解码阶段在寄存器内零分支直连 `M=1` GEMV 与原生 SM75 `mma.sync.m16n8k8` Tensor Core MMA（`2<=M<=32`），零显存写回，实测 `lm_head` 等效带宽达 `711 GB/s`（突破 RTX 2080 Ti 物理 `616 GB/s` 带宽上限）；Prefill（`M>32`）解压至 32 MiB 复用缓冲再走 cuBLAS。
+2. **SM75 原生融合 FP16 HyperConnection v3（`sm75_hc.cu`）**：将 81 层每层 3 次 HC 投影与加权混合融合为单核实现（`M=1` SIMT + `M<=32` L2 一致性 Split-K MMA，全 FP32 累加，误差与 FP64 一致），并将 `NF12-HC` 压缩直融其中，单这项即带来纯解码 `+10.2%` 提速。
+3. **MoE 路由融合与确定性加速（`sm75_moe_ops.cu`、`sm75_router_gemm.cu`、`qwen2_moe.py`）**：`M<=16` 单核 SM75 Router GEMM；补齐 `is_padding` 掩码的确定性单核/双核融合 `topk + moe_align`（修正原生大 M 非确定性与 CUDA Graph 回退问题）；接线启用 `M<=32` 单核融合 `shared_expert_gate`。
+4. **GDN 零显存投影合并与跨步归一化（`qwen_gdn_linear_attn.py`、`tp2-gdn-decode-sm75.patch`）**：将 GDN `in_proj_qkvz` 与 `in_proj_ba` 零额外显存合并为一次 GEMM（兼顾 Prefill）；以单核跨步门控 RMSNorm 消除连续内存拷贝；放开双卡 TP2 GDN 解码调优（`BV=8, WARPS=2, STAGES=1`）。
+5. **DFlash2 通信与词表优化（`dflash2_sm75.py`、`dflash2_pruned_vocab.py`）**：以精确整数指数打包经由 FlashInfer PCIe IPC 替代 DFlash2 步内 8 次 `ncclDevKernel_AllGather_RING`（`KL=0.0`）；提供可选 `147k` 裁剪草稿投影头（仅影响草稿提议，主模型 248k 全词表验证不变）。
+6. **PLE 零系统调用共享 `mmap` + 18MB 热行缓存与上下文融合（`ple_mmap_gather.cpp`、`model_state.py`）**：32G 内存主机无需 `cpu_offload`，用只读共享 `mmap` + 每进程 18MB 无锁热行缓存 + 冷页自适应 `madvise` 替代 `preadv`，合并单核 `_prepare_ngram_context`，配套 `tools/warm_ple_pagecache.py` 10 秒预热页缓存。
+7. **合入 PR #292 与预填充阈值调优**：集成 `@cghgoe` 的 SM75 WMMA QSA 解码与索引核进 CUDA Graph，QSA 预填充索引阈值调至 `8192`。
 
 ## 3 步直接跑和测
 
 ```bash
-# 1. 基于官方 v0.3.5-post2 约 1 分钟打上增量层（底座是 post1 就加 --build-arg BASE_IMAGE=ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post1）
+# 1. 基于官方 v0.3.5-post2 约 2 分钟打上增量层并编译 SM75 CUDA 核
+#    若本地底座是 v0.3.5-post1，加 --build-arg BASE_IMAGE=ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post1
 docker build --platform linux/amd64 -f docker/sm75/Dockerfile.qwen4-tp2-overlay -t vllm-2080ti-qwen4-tp2-opt:v0.3.5-post2 .
 
-# 2. 填好模型路径和显卡号后启动
+# 2. 填好模型路径和显卡号后启动（默认开启 NF12 全量档，可在 env 文件中切 4 档）
 cp tools/qwen4_2x2080ti_opt.env.example qwen4_2x2080ti.env
 ./tools/serve_qwen4_2x2080ti.sh start qwen4_2x2080ti.env
 

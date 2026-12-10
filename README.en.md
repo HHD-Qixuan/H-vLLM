@@ -1,33 +1,55 @@
 <!-- markdownlint-disable MD001 MD041 -->
-# vLLM 2080 Ti Definitive (Qwen4 Dual 2080 Ti Speedup Fork)
+# vLLM 2080 Ti Definitive (Qwen4 Dual 2080 Ti Deep Lossless Speedup Fork)
 
-[简体中文（默认首页）](README.md) | [Detailed Notes & Reverted Ablations](docs/qwen4-2x2080ti-tp2-optimization.md)
+[简体中文（默认首页）](README.md) | [Detailed Technical Notes, Ablations & Reverts](docs/qwen4-2x2080ti-tp2-optimization.md)
 
-Based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.5-post2`) and upstream [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating `@cghgoe`'s [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292) (`933d945a`) plus 5 target-lossless speedups for `Qwen4-35B-A3B-NVFP4 + DFlash2` on dual RTX 2080 Ti 22GB (TP2). All upstream licenses, credits, and original docs are preserved below.
+Based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.5-post2`) and upstream [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating `@cghgoe`'s [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292) (`933d945a`) plus multi-route strictly lossless SM75 optimizations (4 custom SM75 CUDA extensions and 0-ULP bit-exact `FP16-NF12` weight compression) for `Qwen4-35B-A3B-NVFP4` on dual RTX 2080 Ti 22GB (TP2). All upstream licenses, credits, and original docs are preserved below.
 
 ## Benchmarks (2x RTX 2080 Ti 22GB, 250W, NVLink, FP8 KV)
 
-| Workload | Prefill | Decode | Notes |
-| --- | ---: | ---: | --- |
-| Synthetic 4K in / 128 out | `6287 tok/s` | `467 tok/s` | `17.0 ms/step` (`AL=8.0`) |
-| Synthetic 32K in / 512 out | `6033 tok/s` | `470 tok/s` | `17.0 ms/step` (`AL=8.0`) |
-| Real Coding 4K in / 512 out | `5611 tok/s` | `223 tok/s` | Shared host RAM, 58% PLE cache* |
-| Real Coding 32K in / 512 out | `5861 tok/s` | `240 tok/s` | Mean `AL=4.74` |
-| Long Context 64K Needle | `5715 tok/s` | `219 tok/s` | TTFT `11.5 s`, needle PASS |
-| Long Context 128K Needle | `5401 tok/s` | `241 tok/s` | TTFT `24.2 s`, needle PASS |
-| Chinese Tech 4K in / 512 out | `5693 tok/s` | `133 tok/s` | Shared host RAM, 58% PLE cache* |
-| Concurrent B=2 Coding (4K / 256) | `5591 tok/s` | `330 tok/s` | `165 tok/s` per req, wall `2.69 s` |
-| Concurrent B=4 Coding (4K / 256) | `5997 tok/s` | `431 tok/s` | `108 tok/s` per req, wall `4.47 s` |
+Results below compare the previous fork baseline (`v0.3.5-post2` + PR #292 + initial 5 opts) against the zero-PP-loss checkpoint (`NF12=off`) and the full 0-ULP `FP16-NF12` profile (`all_dense + HC=1`, enabled in `tools/qwen4_2x2080ti_opt.env.example`). All runs passed 0-ULP / FP64 kernel verification, dual-mode 16/16 greedy exact-match checks, 64K needle retrieval, thinking parser, and tool-calling tests.
 
-Environment: 32 GiB host RAM; vision, tool calling, thinking mode, and 6K prefix cache all pass; peak GPU temp 67 C. `*` Other GPUs on the same host occupied RAM during this run, limiting PLE PageCache to 58%; dedicated RAM improves 4K coding/Chinese decode further.
+### 1. DFlash2 Speculative Decoding (`K=7`, `147k` pruned draft head)
 
-## What Changed (Target-Lossless)
+| Workload | Prefill | Decode | Step Latency / Mean AL | Gain vs Previous Baseline (Decode) |
+| --- | ---: | ---: | ---: | ---: |
+| Synthetic 4K in / 128 out | `6230 tok/s` | `540.7 tok/s` | `14.68 ms` / `AL=8.00` | `465.5 -> 540.7` (`+16.2%`) |
+| Synthetic 32K in / 512 out | `5912 tok/s` | `548.7 tok/s` | `14.55 ms` / `AL=8.00` | `471.8 -> 548.7` (`+16.3%`) |
+| Real Coding 4K in / 512 out | `5646 tok/s` | `308.1 tok/s` | `15.36 ms` / `AL=4.73` | `278.3 -> 308.1` (`+10.7%`) |
+| Real Coding 32K in / 512 out | `5806 tok/s` | `310.8 tok/s` | `15.22 ms` / `AL=4.75` | `258.1 -> 310.8` (`+20.4%`) |
+| Chinese Tech 4K in / 512 out | `5694 tok/s` | `168.9 tok/s` | `15.05 ms` / `AL=2.54` | Step `17.66 -> 15.05 ms` (`-14.8%`) |
+| Concurrent B=4 Coding (4K / 256) | `5832 tok/s` | `448.8 tok/s` | `40.03 ms` / `AL=4.51` | `431.0 -> 448.8` (`112.2 tok/s` per req) |
 
-1. **PR #292**: Native SM75 WMMA QSA decode & indexer inside CUDA graphs (`B=4` decode `+40%`).
-2. **PLE on 32 GiB RAM**: Shared read-only `mmap` + OpenMP gather replaces per-row `preadv` (zero extra anon RAM, byte-identical, `-0.4 ms/step`), plus `tools/warm_ple_pagecache.py` to warm the 19 GiB PLE table into PageCache in ~10s without OOM.
-3. **TP2 GDN Decode Unlock**: Removes the upstream TP4/B=1 hardcode in `fused_sigmoid_gating.py`; `BV=8, WARPS=2` is fastest on dual 2080 Ti.
-4. **Opt-In Pruned Draft Vocab (default `off`)**: `147k` trims only the DFlash2 draft `lm_head` while target verification stays exact over all 248,320 tokens; covers 100% CJK + 99.6% code. Keep `off` for JP/KR/RU/AR.
-5. **Tooling & Tuning**: `VLLM_SM75_QSA_INDEXER_MIN_SEQ=8192`, ~1-min overlay Dockerfile, portable launcher, stdlib-only benchmark script, and `./launcher.sh` compatibility.
+### 2. Pure Target Decode without Draft (`T=1`, `SPEC_METHOD=none`)
+
+| Workload | Previous Baseline | Zero-PP-Loss (`NF12=off`) | Full NF12 (`all_dense+HC=1`) | Gain vs Baseline |
+| --- | ---: | ---: | ---: | ---: |
+| Short (256 in / 512 out) | `89.15 tok/s` (`11.22 ms`) | `101.99 tok/s` (`9.80 ms`) | `115.50 tok/s` (`8.66 ms`) | `+29.6%` |
+| Synthetic 4K / 512 | `88.36 tok/s` | `100.65 tok/s` | `113.91 tok/s` (`8.78 ms`) | `+28.9%` |
+| Real Coding 4K / 32K | `88.16 / 87.16 tok/s` | `99.65 / 99.34 tok/s` | `112.27 / 112.11 tok/s` | `+27.3% / +28.6%` |
+| Chinese Tech 4K / 512 | `87.82 tok/s` | `99.72 tok/s` | `112.42 tok/s` (`8.90 ms`) | `+28.0%` |
+| Concurrent B=4 (4K / 256) | `241.31 tok/s` | `262.33 tok/s` | `282.73 tok/s` (`70.7` per req) | `+17.2%` |
+
+### 3. Four Runtime NF12 Lossless Presets (Env Toggle, No Rebuild Needed)
+
+| Env Preset | `T=1` Pure Decode | `T=8` 32K Full Accept | `T=8` 4K Prefill | `T=8` B=4 Step | Best Fit |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `VLLM_SM75_NF12_MODE=all_dense VLLM_SM75_NF12_HC=1` (example default) | `115.5 tok/s` | `548.7 tok/s` | `6230 tok/s` (`-5.4%`) | `40.03 ms` | Max single-stream decode & interactive coding |
+| `VLLM_SM75_NF12_MODE=all_dense VLLM_SM75_NF12_HC=0` | `112.2 tok/s` | `537.4 tok/s` | `6557 tok/s` (`-0.5%`) | `40.39 ms` | Balanced decode and 4K prefill |
+| `VLLM_SM75_NF12_MODE=lm_head_only` | `104.6 tok/s` | `515.7 tok/s` | `6568 tok/s` (`0.0%`) | `38.89 ms` | Strictly 0% prefill impact & high concurrency |
+| `VLLM_SM75_NF12_MODE=off` (code default; other models untouched) | `102.0 tok/s` | `503.2 tok/s` | `6589 tok/s` (ref) | `38.37 ms` | Kernel/comm speedups only, no weight compression |
+
+Notes: Full `NF12` keeps 32K prefill essentially unchanged (`5810 -> 5806 tok/s`, `-0.1%`) and frees ~550 MiB/GPU of weights so `T=8` KV cache recovers to `5.53 GiB / 706.5K tokens` (`T=1`: `6.68 GiB / 1.115M tokens`). The concrete tradeoff is a `5.4%–7.1%` 4K prefill drop vs `NF12=off` (`+36 to +45 ms` TTFT) and `+1.66 ms` step latency at `B=4 T=8` (`M=32`).
+
+## Technical Methods (All Strictly Lossless)
+
+1. **0-ULP Bit-Exact `FP16-NF12` Weight Compression (`nf12_sm75.cu`, `nf12_linear.py`)**: Compresses BF16-origin FP16 weights (`lm_head`, GDN, QSA, shared expert, DFlash2 dense, and 81 HC layers) to fixed 12-bit super-atoms plus a compact escape table (`0.43%–1.82%` escape rate, `75.5%–76.8%` size, bit-exact reversible). Decode decompresses in registers with zero VRAM write-back directly into `M=1` GEMV or native SM75 `mma.sync.m16n8k8` Tensor Core MMA (`2<=M<=32`), reaching `711 GB/s` effective FP16 bandwidth on `lm_head` (above 2080 Ti's `616 GB/s` physical GDDR6 ceiling). Prefill (`M>32`) decodes into a shared 32 MiB scratch buffer and runs cuBLAS.
+2. **SM75 Fused FP16 HyperConnection v3 (`sm75_hc.cu`)**: Fuses all 81 layers of HC projections and weighted mixing into single-kernel FP32-accumulated SIMT (`M=1`) and L2-coherent Split-K MMA (`M<=32`), with integrated `NF12-HC` support (`+10.2%` on pure `T=1` decode alone).
+3. **Deterministic MoE Routing & Router GEMM (`sm75_moe_ops.cu`, `sm75_router_gemm.cu`, `qwen2_moe.py`)**: Single-kernel SM75 Router GEMM (`M<=16`); `is_padding`-aware deterministic 1-kernel/2-kernel fused `topk + moe_align` (fixing upstream CUDA Graph fallback and large-M non-determinism); wired single-kernel fused `shared_expert_gate` (`M<=32`).
+4. **GDN Zero-VRAM Projection Merge & Strided Norm (`qwen_gdn_linear_attn.py`, `tp2-gdn-decode-sm75.patch`)**: Merges `in_proj_qkvz` + `in_proj_ba` into one GEMM with zero extra VRAM (including prefill); replaces contiguous copies with a strided gated RMSNorm kernel; unlocks TP2 GDN decode tuning (`BV=8, WARPS=2, STAGES=1`).
+5. **DFlash2 IPC Scale Sync & Opt-In Pruned Draft Vocab (`dflash2_sm75.py`, `dflash2_pruned_vocab.py`)**: Replaces 8 per-step `ncclDevKernel_AllGather_RING` calls inside DFlash2 with exact integer-exponent packing over FlashInfer PCIe IPC (`KL=0.0`); opt-in `147k` pruned draft `lm_head` (100% CJK + 99.6% code; target 248k verification unchanged).
+6. **PLE Shared `mmap` + 18MB Hot-Row Cache & Fused N-gram Context (`ple_mmap_gather.cpp`, `model_state.py`)**: Zero-syscall read-only `mmap` with lock-free 18MB hot-row cache and adaptive `madvise` replacing `preadv`, fused 1-kernel `_prepare_ngram_context`, plus `tools/warm_ple_pagecache.py` for 32 GiB RAM hosts.
+7. **PR #292 & Prefill Tuning**: Native SM75 WMMA QSA decode & indexer inside CUDA graphs and `VLLM_SM75_QSA_INDEXER_MIN_SEQ=8192`.
 
 ## 3-Step Quick Start
 

@@ -1,23 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build the Qwen4 extensions against the runtime's CUDA and Torch."""
+"""Build the Qwen4 extensions against the runtime's CUDA and Torch.
+
+Usage:
+  python3 build-sm75.py <site_packages_dir> [ext_name ...]
+When extension names are omitted, all SM75 Qwen4 extensions are built.
+Independent CUDA extensions are built in parallel (bounded by MAX_JOBS).
+"""
+import concurrent.futures
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
-from torch.utils.cpp_extension import load
 
-source = Path(__file__).parent
-site = Path(sys.argv[1])
-qwen4 = site / "vllm/models/qwen4_exp/nvidia"
+def get_extensions(site: Path):
+    qwen4 = site / "vllm/models/qwen4_exp/nvidia"
+    layers = site / "vllm/model_executor/layers"
+    router = layers / "fused_moe/router"
+    return (
+        ("qwen4_sm75_gdn", "gdn_checkpoints.cu", site, True, ["-DQWEN4_SM75_GDN_COLS=1"]),
+        ("qwen4_sm75_qsa_wmma", "qsa_sm75_wmma.cu", qwen4, False, []),
+        ("qwen4_sm75_qsa_paged", "qsa_sm75_paged.cu", qwen4 / "ops", True, ["--use_fast_math"]),
+        ("qwen4_sm75_qsa_indexer", "qsa_sm75_indexer.cu", qwen4 / "ops", True, ["--use_fast_math"]),
+        ("qwen4_sm75_dcp_direct_fp32", "dcp_direct_a2a_fp32.cu", qwen4, False, []),
+        # Strictly exact IEEE-754 (no --use_fast_math) SM75 deep-opt kernels
+        ("sm75_hc_v3_ext", "sm75_hc.cu", qwen4, True, []),
+        ("sm75_moe_ops_ext", "sm75_moe_ops.cu", router, True, []),
+        ("sm75_router_gemm_ext", "sm75_router_gemm.cu", router, True, []),
+        ("nf12_sm75_ext", "nf12_sm75.cu", layers, True, []),
+    )
 
-for name, filename, target, python_module, defines in (
-    ("qwen4_sm75_gdn", "gdn_checkpoints.cu", site, True, ["-DQWEN4_SM75_GDN_COLS=1"]),
-    ("qwen4_sm75_qsa_wmma", "qsa_sm75_wmma.cu", qwen4, False, []),
-    ("qwen4_sm75_qsa_paged", "qsa_sm75_paged.cu", qwen4 / "ops", True, ["--use_fast_math"]),
-    ("qwen4_sm75_qsa_indexer", "qsa_sm75_indexer.cu", qwen4 / "ops", True, ["--use_fast_math"]),
-    ("qwen4_sm75_dcp_direct_fp32", "dcp_direct_a2a_fp32.cu", qwen4, False, []),
-):
+
+def build_one(source: Path, entry) -> None:
+    from torch.utils.cpp_extension import load
+
+    name, filename, target, python_module, defines = entry
+    t0 = time.monotonic()
+    print(f"[build-sm75] Compiling {name} ({filename})...", flush=True)
     with tempfile.TemporaryDirectory(prefix=name) as build_dir:
         load(
             name=name,
@@ -28,3 +50,49 @@ for name, filename, target, python_module, defines in (
             is_python_module=python_module,
         )
         shutil.copy2(Path(build_dir) / f"{name}.so", target)
+    print(f"[build-sm75] Built {name} in {time.monotonic() - t0:.1f}s -> {target}", flush=True)
+
+
+def main() -> None:
+    source = Path(__file__).parent
+    if len(sys.argv) >= 4 and sys.argv[1] == "--worker":
+        site = Path(sys.argv[2])
+        target_name = sys.argv[3]
+        ext_map = {item[0]: item for item in get_extensions(site)}
+        build_one(source, ext_map[target_name])
+        return
+
+    site = Path(sys.argv[1])
+    selected = set(sys.argv[2:])
+    extensions = get_extensions(site)
+    known = {item[0] for item in extensions}
+    unknown = selected - known
+    if unknown:
+        raise SystemExit(f"Unknown extension target(s): {sorted(unknown)}")
+
+    todo = [item for item in extensions if not selected or item[0] in selected]
+    max_jobs = max(1, int(os.environ.get("MAX_JOBS", "2") or "2"))
+    workers = min(len(todo), max_jobs)
+    if workers <= 1:
+        for entry in todo:
+            build_one(source, entry)
+        return
+
+    env = os.environ.copy()
+    env["MAX_JOBS"] = "1"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [
+            pool.submit(
+                subprocess.run,
+                [sys.executable, str(Path(__file__).resolve()), "--worker", str(site), entry[0]],
+                check=True,
+                env=env,
+            )
+            for entry in todo
+        ]
+        for fut in futs:
+            fut.result()
+
+
+if __name__ == "__main__":
+    main()
