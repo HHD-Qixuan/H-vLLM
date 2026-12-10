@@ -29,8 +29,8 @@ logger = init_logger(__name__)
 
 _NF12_EXT = None
 _NF12_TRIED = False
-_NF12_WS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-_NF12_P2_BUFS: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_NF12_WS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_NF12_P2_BUFS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _NF12_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
 _NF12_STATS: dict[int, list[int]] = {}  # [count, raw_bytes, comp_bytes]
 
@@ -78,14 +78,16 @@ def get_nf12_ext():
 
 def _ensure_ws(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    bufs = _NF12_WS.get(idx)
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (idx, stream_id)
+    bufs = _NF12_WS.get(key)
     if bufs is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("NF12 workspace must be allocated before CUDA graph capture")
         ws = torch.empty((4 * 32 * 8192,), dtype=torch.float32, device=device)
         td = torch.zeros((8192,), dtype=torch.int32, device=device)
         bufs = (ws, td)
-        _NF12_WS[idx] = bufs
+        _NF12_WS[key] = bufs
     return bufs
 
 
@@ -95,7 +97,9 @@ def _ensure_p2_buffers(
     """Ensure tiny P2-3C scratch buffers (logits [8,256] fp16, layer_done [1] i32, gate_scale [32] fp32)."""
     _ensure_ws(device)
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    bufs = _NF12_P2_BUFS.get(idx)
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (idx, stream_id)
+    bufs = _NF12_P2_BUFS.get(key)
     if bufs is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("NF12 P2 buffers must be allocated before CUDA graph capture")
@@ -103,8 +107,16 @@ def _ensure_p2_buffers(
         layer_done = torch.zeros((1,), dtype=torch.int32, device=device)
         gate_scale = torch.empty((32,), dtype=torch.float32, device=device)
         bufs = (logits_buf, layer_done, gate_scale)
-        _NF12_P2_BUFS[idx] = bufs
+        _NF12_P2_BUFS[key] = bufs
     return bufs
+
+
+def ensure_nf12_stream_buffers(device: torch.device, stream: torch.cuda.Stream) -> None:
+    """Preallocate stream-private NF12 workspace & P2 buffers before CUDA graph capture."""
+    if torch.cuda.is_current_stream_capturing():
+        return
+    with torch.cuda.stream(stream):
+        _ensure_p2_buffers(device)
 
 
 def nf12_router_topk_softmax_256_k8(
@@ -114,6 +126,7 @@ def nf12_router_topk_softmax_256_k8(
     topk_ids: torch.Tensor,
     renormalize: bool = True,
     pad_mask: torch.Tensor | None = None,
+    meta_i32: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     ext = get_nf12_ext()
     assert ext is not None
@@ -121,35 +134,119 @@ def nf12_router_topk_softmax_256_k8(
     ws, td = _ensure_ws(x.device)
     logits_buf, layer_done, _ = _ensure_p2_buffers(x.device)
     rsk = 0 if M == 1 else 4
-    ext.nf12_router_topk_softmax_256_k8(
+    if (
+        2 <= M <= 4
+        and hasattr(ext, "nf12_router_topk_softmax_1bar_256_k8")
+        and os.environ.get("VLLM_SM75_ROUTER_1BAR", "1") != "0"
+    ):
+        ext.nf12_router_topk_softmax_1bar_256_k8(
+            x,
+            nf12_w.packed,
+            nf12_w.escapes,
+            nf12_w.exp_base,
+            nf12_w.K,
+            topk_weights,
+            topk_ids,
+            renormalize,
+            pad_mask,
+            ws,
+            layer_done,
+            rsk,
+            meta_i32,
+        )
+        return topk_weights, topk_ids
+    if meta_i32 is not None and M > 1:
+        ext.nf12_router_topk_softmax_256_k8(
+            x,
+            nf12_w.packed,
+            nf12_w.escapes,
+            nf12_w.exp_base,
+            nf12_w.K,
+            topk_weights,
+            topk_ids,
+            renormalize,
+            pad_mask,
+            ws,
+            td,
+            logits_buf,
+            layer_done,
+            rsk,
+            meta_i32,
+        )
+    else:
+        ext.nf12_router_topk_softmax_256_k8(
+            x,
+            nf12_w.packed,
+            nf12_w.escapes,
+            nf12_w.exp_base,
+            nf12_w.K,
+            topk_weights,
+            topk_ids,
+            renormalize,
+            pad_mask,
+            ws,
+            td,
+            logits_buf,
+            layer_done,
+            rsk,
+        )
+    return topk_weights, topk_ids
+
+
+def nf12_router_shared_gate_up_m1(
+    x: torch.Tensor,
+    router_nf12: NF12Weight,
+    sh_gu_nf12: NF12Weight,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    renormalize: bool = True,
+    pad_mask: torch.Tensor | None = None,
+    gate_w: torch.Tensor | None = None,
+    sh_inter_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Phase 3 Track 5A: Single-stream M=1 fused Router+TopK + Shared GateUp+SiLU (+ Shared Gate)."""
+    ext = get_nf12_ext()
+    assert ext is not None
+    N_half = sh_gu_nf12.N // 2
+    if sh_inter_out is None:
+        sh_inter_out = torch.empty((1, N_half), dtype=x.dtype, device=x.device)
+    logits_buf, layer_done, gs_buf = _ensure_p2_buffers(x.device)
+    gate_scale = gs_buf[:1] if gate_w is not None else None
+    ext.nf12_router_shared_gate_up_m1(
         x,
-        nf12_w.packed,
-        nf12_w.escapes,
-        nf12_w.exp_base,
-        nf12_w.K,
+        router_nf12.packed,
+        router_nf12.escapes,
+        router_nf12.exp_base,
         topk_weights,
         topk_ids,
         renormalize,
         pad_mask,
-        ws,
-        td,
         logits_buf,
         layer_done,
-        rsk,
+        sh_gu_nf12.packed,
+        sh_gu_nf12.escapes,
+        sh_gu_nf12.exp_base,
+        N_half,
+        router_nf12.K,
+        gate_w,
+        gate_scale,
+        sh_inter_out,
     )
-    return topk_weights, topk_ids
+    return sh_inter_out, gate_scale
 
 
 def nf12_gate_up_silu(
     x: torch.Tensor,
     nf12_w: NF12Weight,
     gate_w: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     ext = get_nf12_ext()
     assert ext is not None
     M = int(x.shape[0])
     N_half = nf12_w.N // 2
-    out = torch.empty((M, N_half), dtype=x.dtype, device=x.device)
+    if out is None:
+        out = torch.empty((M, N_half), dtype=x.dtype, device=x.device)
     gate_scale = None
     if gate_w is not None:
         _, _, gs_buf = _ensure_p2_buffers(x.device)

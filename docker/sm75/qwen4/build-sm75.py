@@ -21,6 +21,7 @@ def get_extensions(site: Path):
     layers = site / "vllm/model_executor/layers"
     router = layers / "fused_moe/router"
     experts = layers / "fused_moe/experts"
+    gdn = layers / "mamba/gdn"
     return (
         ("qwen4_sm75_gdn", "gdn_checkpoints.cu", site, True, ["-DQWEN4_SM75_GDN_COLS=1"]),
         ("qwen4_sm75_qsa_wmma", "qsa_sm75_wmma.cu", qwen4, False, []),
@@ -35,6 +36,7 @@ def get_extensions(site: Path):
         ("sm75_async_ple_ext", "sm75_async_ple.cu", qwen4, True, []),
         ("sm75_ipc_ops_ext", "sm75_ipc_ops.cu", qwen4, True, ["--expt-relaxed-constexpr"]),
         ("sm75_nvfp4_moe_ext", "sm75_nvfp4_moe.cu", experts, True, ["--expt-relaxed-constexpr"]),
+        ("sm75_gdn_decode_ext", "sm75_gdn_decode.cu", gdn, True, ["--expt-relaxed-constexpr"]),
     )
 
 

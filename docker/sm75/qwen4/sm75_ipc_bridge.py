@@ -19,6 +19,7 @@ logger = init_logger(__name__)
 _EXT = None
 _INIT_DONE = False
 _READY = False
+_HC_TP2_PTRS: tuple[int, int, int, int, int, int, int] | None = None
 _MAX_AG_BYTES = 8 * 1024 * 1024  # 8 MiB/slot -> covers M<=32 x 124,160 fp16
 
 
@@ -186,3 +187,13 @@ def ipc_tp2_dflash2_sync_scales(
     payload: torch.Tensor, scales: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return _EXT.ipc_tp2_dflash2_sync_scales(payload, scales)
+
+
+def get_hc_tp2_ptrs() -> tuple[int, int, int, int, int, int, int] | None:
+    global _HC_TP2_PTRS
+    if _HC_TP2_PTRS is not None:
+        return _HC_TP2_PTRS
+    if not _READY or _EXT is None or not hasattr(_EXT, "get_hc_tp2_ptrs"):
+        return None
+    _HC_TP2_PTRS = tuple(int(v) for v in _EXT.get_hc_tp2_ptrs())
+    return _HC_TP2_PTRS

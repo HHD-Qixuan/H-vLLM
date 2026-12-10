@@ -1,47 +1,56 @@
 <!-- markdownlint-disable MD001 MD041 -->
 # vLLM 2080 Ti Definitive (Dual RTX 2080 Ti 22GB · Qwen4 Dedicated Lossless Fork)
 
-[简体中文（默认首页）](README.md) | [Detailed Technical Notes, KL Audit & Reverts](docs/qwen4-2x2080ti-tp2-optimization.md)
+[简体中文（默认首页）](README.md) | [Detailed Technical Notes, KL Audit & Reverts](docs/qwen4-2x2080ti-tp2-optimization.md) | [Changelog](CHANGELOG.md)
 
-This fork focuses exclusively on strictly lossless SM75 acceleration for **`Qwen4-35B-A3B-NVFP4` (+ `DFlash2`) on `2x RTX 2080 Ti 22GB` (NVLink, TP2)**. It is built on upstream [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (synced to `v0.3.5-post4`) and [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating `@cghgoe`'s [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292). Unrelated T10 and non-Qwen4 profiles have been pruned for clarity. All 7 added SM75 CUDA extensions compile without `--use_fast_math` (exact IEEE-754 + FP32 accumulation). All upstream licenses and attribution are preserved.
+This fork focuses exclusively on strictly lossless SM75 acceleration for **`Qwen4-35B-A3B-NVFP4` (+ `DFlash2`) on `2x RTX 2080 Ti 22GB` (NVLink, TP2)**. It is built on upstream [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (synced to `v0.3.5-post4`) and [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating `@cghgoe`'s [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292). Unrelated T10 and non-Qwen4 profiles have been pruned for clarity. All 8 added SM75 CUDA extensions compile without `--use_fast_math` (exact IEEE-754 + FP32 accumulation). All upstream licenses and attribution are preserved.
 
-## Benchmarks: Upstream `v0.3.5-post4` vs Current Optimized Build
+Current release: **`v0.3.5-post4-opt3`** (built on upstream `v0.3.5-post4`).
+
+## Benchmarks: Upstream `v0.3.5-post4` vs Latest `v0.3.5-post4-opt3`
 
 Identical host and hardware: `2x RTX 2080 Ti 22GB` (SM75, NVLink NV2, TP2, `250 W` power limit), `AMD EPYC 7302`, `31.17 GiB` RAM, FP8 KV. Upstream baseline is unmodified `weicj/vLLM-2080Ti-Definitive v0.3.5-post4` using upstream's `2x2080Ti 4x262K` defaults (Humming MoE enabled, `BLNHC`, `MAX_BATCHED_TOKENS=4096`) with identical PLE PageCache warming for a fair comparison.
 
 ### 1. DFlash2 Speculative Decoding (`K=7`)
 
-| Workload | Upstream `v0.3.5-post4` (PP / TG / Step) | Current Optimized (PP / TG / Step) | Decode Gain |
+| Workload | Upstream `v0.3.5-post4` (PP / TG / Step) | Latest `v0.3.5-post4-opt3` (PP / TG / Step) | Decode Gain |
 | --- | ---: | ---: | ---: |
-| Synthetic 4K in / 128 out | `6247.3` / `414.19 tok/s` (`19.16 ms`) | `6409.6` / `607.89 tok/s` (`13.06 ms`, `AL=8.00`) | `+46.8%` |
-| Synthetic 32K in / 512 out | `5450.5` / `414.08 tok/s` (`19.28 ms`) | `5893.2` / `617.07 tok/s` (`12.94 ms`, `AL=8.00`) | `+49.0%` |
-| Real Coding 4K in / 512 out | `5550.0` / `226.93 tok/s` (`19.41 ms`) | `5420.8` / `346.38 tok/s` (`13.41 ms`, `AL=4.67`) | `+52.6%` |
-| Real Coding 32K in / 512 out | `5326.8` / `228.68 tok/s` (`19.77 ms`) | `5785.3` / `322.36 tok/s` (`13.32 ms`, `AL=4.32`)* | `+41.0%` |
-| Chinese Tech 4K in / 512 out | `5759.3` / `144.66 tok/s` (`19.20 ms`) | `5579.5` / `212.70 tok/s` (`13.20 ms`, `AL=2.81`) | `+47.0%` |
-| Concurrent B=4 Coding (4K / 256) | `5360.3` / `264.27 tok/s` (`67.10 ms`, `66.1`/req) | `5800.6` / `462.99 tok/s` (`39.67 ms`, `115.7`/req) | `+75.2%` |
+| Synthetic 4K in / 128 out | `6247.3` / `414.19 tok/s` (`19.16 ms`) | `6537.5` / `635.17 tok/s` (`12.49 ms`, `AL=8.00`) | `+53.4%` |
+| Synthetic 32K in / 512 out | `5450.5` / `414.08 tok/s` (`19.28 ms`) | `5905.1` / `646.28 tok/s` (`12.35 ms`, `AL=8.00`) | `+56.1%` |
+| Real Coding 4K in / 512 out | `5550.0` / `226.93 tok/s` (`19.41 ms`) | `5593.1` / `378.77 tok/s` (`12.85 ms`, `AL=4.91`) | `+66.9%` |
+| Real Coding 32K in / 512 out | `5326.8` / `228.68 tok/s` (`19.77 ms`) | `5755.3` / `351.78 tok/s` (`12.74 ms`, `AL=4.49`) | `+53.8%` |
+| Chinese Tech 4K in / 512 out | `5759.3` / `144.66 tok/s` (`19.20 ms`) | `5673.3` / `200.93 tok/s` (`12.59 ms`, `AL=2.55`)* | `+38.9%` |
+| Concurrent B=4 Coding (4K / 256) | `5360.3` / `264.27 tok/s` (`67.10 ms`, `66.1`/req) | `5764.7` / `455.59 tok/s` (`38.75 ms`, `113.9`/req) | `+72.4%` |
 
-`*` Measured with concurrent background 42 GB disk download reducing PLE PageCache residency to 66.2%; dedicated-RAM full-warm residency reached `349.23 tok/s` (`13.30 ms/step`).
+`*` Per-step latency dropped from `19.20 ms` to `12.59 ms` (`-34.4%` step time, `+52.5%` raw step throughput); mean acceptance length `AL` varied from `2.79` to `2.55` on this run due to greedy near-tie branching (an identical-kernel run at `AL=2.81` measured `223.98 tok/s` at `12.54 ms/step`).
 
 ### 2. Pure Target Decode without Draft (`T=1`, `SPEC_METHOD=none`)
 
-| Workload | Upstream `v0.3.5-post4` (PP / TG / Latency) | Current Optimized (PP / TG / Latency) | Decode Gain |
+| Workload | Upstream `v0.3.5-post4` (PP / TG / Latency) | Latest `v0.3.5-post4-opt3` (PP / TG / Latency) | Decode Gain |
 | --- | ---: | ---: | ---: |
-| Short (256 in / 512 out) | `-` / `88.97 tok/s` (`11.24 ms`) | `-` / `139.54 tok/s` (`7.17 ms`) | `+56.8%` |
-| Synthetic 4K / 512 | `6123.6` / `86.59 tok/s` (`11.55 ms`) | `6251.1` / `137.21 tok/s` (`7.29 ms`) | `+58.5%` |
-| Real Coding 4K / 512 | `3064.6`** / `86.09 tok/s` (`11.62 ms`) | `5476.3` / `135.73 tok/s` (`7.37 ms`) | `+57.7%` |
-| Real Coding 32K / 512 | `5239.9` / `85.22 tok/s` (`11.73 ms`) | `5668.0` / `135.03 tok/s` (`7.41 ms`) | `+58.4%` |
-| Chinese Tech 4K / 512 | `5744.1` / `86.06 tok/s` (`11.62 ms`) | `5562.5` / `136.01 tok/s` (`7.35 ms`) | `+58.0%` |
-| Concurrent B=4 (4K / 256) | `5565.3` / `216.48 tok/s` (`54.1`/req) | `5929.0` / `316.30 tok/s` (`79.1`/req) | `+46.1%` |
+| Short (256 in / 512 out) | `-` / `88.97 tok/s` (`11.24 ms`) | `-` / `151.21 tok/s` (`6.61 ms`) | `+70.0%` |
+| Synthetic 4K / 512 | `6123.6` / `86.59 tok/s` (`11.55 ms`) | `6474.9` / `148.49 tok/s` (`6.73 ms`) | `+71.5%` |
+| Real Coding 4K / 512 | `3064.6`** / `86.09 tok/s` (`11.62 ms`) | `5445.2` / `147.04 tok/s` (`6.80 ms`) | `+70.8%` |
+| Real Coding 32K / 512 | `5239.9` / `85.22 tok/s` (`11.73 ms`) | `5698.3` / `145.82 tok/s` (`6.86 ms`) | `+71.1%` |
+| Chinese Tech 4K / 512 | `5744.1` / `86.06 tok/s` (`11.62 ms`) | `5479.1` / `146.70 tok/s` (`6.82 ms`) | `+70.5%` |
+| Concurrent B=4 (4K / 256) | `5565.3` / `216.48 tok/s` (`54.1`/req) | `5970.0` / `323.77 tok/s` (`80.9`/req) | `+49.6%` |
 
 `**` Upstream's default `MAX_BATCHED_TOKENS=4096` split the 4,119-token coding prompt into 2 chunks plus cold chat-4K Triton JIT.
 
 ### 3. KL Verification vs Upstream `v0.3.5-post4`, Acceptance & Tradeoffs
 
-- **KL vs unmodified upstream `v0.3.5-post4`**:
-  - `T=8 DFlash2` vs upstream `T=8`: **`48/48`** (`16/16` exact greedy token match on `kl_en`, `kl_code`, and `kl_zh`; `kl_code step0_kl = 4.90e-6`, `mean_kl = 1.90e-4`; `kl_zh step0_kl = 9.55e-4`; `kl_en step0_kl = 1.38e-2`).
-  - `T=1` no-draft vs upstream `T=1`: `kl_code` `16/16` (`step0_kl = 4.05e-7`, `mean_kl = 8.80e-5`), `kl_zh` `16/16` (`step0_kl = 5.67e-3`); `kl_en` branches at token 7 (`7/16`, `step0_kl = 4.58e-3`), the exact same near-tie position where upstream `v0.3.5-post4`'s own `T=8` vs `T=1` diverges (`7/16`), while our `T=8` vs `T=1` agrees `48/48` (`step0_kl = 0.0` on `kl_en` and `kl_zh`).
-- **Functional acceptance**: Thinking mode (`reasoning-parser qwen4`) PASS, tool calling (`tool-call-parser qwen4`) PASS, true >64K needle retrieval (`66,752` prompt tokens) PASS (`11.93 s`, ~`5595 tok/s` end-to-end).
-- **Explicit VRAM tradeoff**: Because of `MAX_BATCHED_TOKENS=8192`, per-stream NF12 prefill scratch, and async PLE buffers, available KV cache is `T=8: 5.34 GiB / 685,730 tokens` (`2.62x` at 262K) and `T=1: 6.48 GiB / 1,084,668 tokens` (`4.14x` at 262K), compared with upstream `4096`-chunk defaults (`6.40 GiB / 841,791` and `7.48 GiB / 1,251,832`).
+- **KL vs unmodified upstream `v0.3.5-post4`** (matching-prefix window):
+  - `T=8 DFlash2` vs upstream `T=8`: `kl_code` `16/16` (`step0_kl = 1.13e-6`, `mean_kl = 1.45e-4`), `kl_zh` `16/16` (`step0_kl = 4.58e-3`, `mean_kl = 3.34e-3`), `kl_en` `6/16` (near-tie branch at token 7, matching-prefix `mean_kl = 6.44e-3`).
+  - `T=1` no-draft vs upstream `T=1`: `kl_code` `16/16` (`step0_kl = 7.07e-7`, `mean_kl = 4.75e-5`), `kl_zh` `16/16` (`mean_kl = 4.53e-3`), `kl_en` `6/16` (matching-prefix `mean_kl = 6.84e-3`).
+  - Speculative equivalence (`T=8` vs `T=1` within `v0.3.5-post4-opt3`): `kl_code` `16/16` (`step0_kl = 1.59e-6`, `mean_kl = 3.36e-4`), `kl_zh` `16/16` (`step0_kl = 0.00`, `mean_kl = 1.10e-4`), `kl_en` `7/16` (`step0_kl = 0.00`, `mean_kl = 8.11e-4`), tighter than upstream's own `T=8` vs `T=1` (`kl_en` `7/16` `mean_kl = 4.74e-3`, `kl_zh` `step0_kl = 5.12e-3`).
+- **Functional acceptance**: Thinking mode (`reasoning-parser qwen4`) PASS (`86.25`), tool calling (`tool-call-parser qwen4`) PASS, true >64K needle retrieval (`66,752` prompt tokens) PASS (`12.29 s`, ~`5431.8 tok/s` end-to-end).
+- **Explicit VRAM tradeoff**: Because of `MAX_BATCHED_TOKENS=8192`, per-stream NF12 prefill scratch, and async PLE buffers, available KV cache is `T=8: 5.31 GiB / 685,730 tokens` (`2.62x` at 262K) and `T=1: 6.46 GiB / 1,080,869 tokens` (`4.12x` at 262K), compared with upstream `4096`-chunk defaults (`6.40 GiB / 841,791` and `7.48 GiB / 1,251,832`).
+
+## Release History
+
+- **`v0.3.5-post4-opt3` (Latest)**: Added TP2 pipelined-overlap NF12 HyperConnection (`up_warps=4`, 0-ULP, in-band `-0.0` NVLink IPC), zero-spill SM75 native CUDA GDN decode + fused Gated RMSNorm (`sm75_gdn_decode.cu`, `2x4=8 CS`), single-stream `M=1` fused `Router+TopK+SharedGateUp`, `M=2..4` 1-barrier SMEM Router, `M=2..8` multi-stream Shared+MoE overlap with inline router grouping, and `QSA SM75 16-split` + conditional padding-only zeroing. Raised `T=1` to `151.21 tok/s` (`6.61 ms`) and `T=8` to `646.28 tok/s` (`S32K`, `12.35 ms`), `378.77 tok/s` (`C4K`), and `351.78 tok/s` (`C32K`).
+- **`v0.3.5-post4-opt2`**: Synced upstream `v0.3.5-post4`, pruned non-2080Ti/Qwen4 profiles, and integrated 0-ULP `FP16-NF12` weight compression + coalesced prefill decoder, native SM75 NVFP4 MoE, fused `qsa_prepare`, TP2 NVLink IPC fused comm, and zero-sync GPU-triggered async PLE worker (`T=1` `139.54 tok/s`, `T=8 S32K` `617.07 tok/s`).
+- **`v0.3.5-post1-opt1`**: Initial baseline pass (PR #292 WMMA QSA, PLE mmap gather, TP2 GDN decode tuning, DFlash2 147k pruned draft head, FP16 HC v3).
 
 ---
 
@@ -74,12 +83,12 @@ python3 tools/bench_qwen4.py --base-url http://127.0.0.1:8080/v1 --suite quick
 
 ## Technical Highlights (All Strictly Lossless)
 
-1. **Native SM75 Warp-Specialized Tensor-Core NVFP4 MoE (`sm75_nvfp4_moe.cu`)**: In-place `mma.sync.aligned.m16n8k8` kernel reading Marlin-repacked NVFP4 weights and `S0E5M3` scales (`2.24x` over Marlin at `M=1`, `1.28x` at `M=8`, zero extra weight VRAM).
-2. **0-ULP `FP16-NF12` Weight Compression + Fused Router/Shared Expert + Coalesced Prefill Decoder (`nf12_sm75.cu`, `nf12_linear.py`)**: Bit-exact fixed 12-bit super-atoms + compact escape table (`0.43%–1.82%` escapes) feeding `M=1` GEMV and `mma.sync.m16n8k8` straight from registers (`711 GB/s` effective FP16 bandwidth on `lm_head`), NF12 1-kernel `Router+TopK(256, k=8)`, 2-kernel in-place `Shared Expert`, per-stream prefill scratch, and 4-warp coalesced 128B `uint4` SMEM prefill decoder (`446.3 GB/s`).
-3. **SM75 FP16 Fused `qsa_prepare` with Exact Software FP8 E4M3FN (`qsa_prepare.py`, `qsa.py`, `qsa_indexer.py`)**: Exact IEEE-754 RNE software FP32->FP8 E4M3FN (`0 / 65,536` mismatches) collapsing 150+ unfused launches into 10 Triton kernels (`14.16x` @ `T=1`, `7.30x` @ `T=8`).
-4. **TP2 NVLink IPC Fused Communication Suite (`sm75_ipc_ops.cu`, `sm75_ipc_bridge.py`)**: Single-kernel NVLink IPC fused `AllReduce + HC Combine + GroupedGemmaRMSNorm` (in-band `+0.0 -> -0.0` sentinel), direct P2P 2D AllGather, 1-kernel TP2 `topk1`, 1-kernel DFlash2 scale-sync (`2.58 us/call`), and folded `1/32` scale in `_dflash2_grouped_conv_kernel`.
-5. **Zero-Sync GPU-Triggered Async PLE Worker (`sm75_async_ple.cu`, `ple_mmap_gather.cpp`)**: GPU-enqueued pinned-memory ring buffer with 262,144-slot (`35.6 MB/worker`) lock-free cache and multi-miss prefetch for 32 GiB RAM hosts.
-6. **SM75 Fused FP16 HC v3, GDN Strided Zero-Copy & 2-Kernel Greedy Rejection (`sm75_hc.cu`, `fused_sigmoid_gating.py`, `rejection_sampler.py`, `sm75_moe_ops.cu`)**: FP32-accumulated 81-layer HC v3, zero-copy GDN eliminating 60 copy launches (0-ULP), 2-kernel DFlash2 greedy rejection, and PR #292 WMMA QSA decode in CUDA graphs.
+1. **TP2 Pipelined-Overlap NF12 HyperConnection (`nf12_sm75.cu`, `sm75_ipc_ops.cu`, `hyperconnection.py`)**: Splits 80-layer HC dense projections (`up_warps=4`) and overlaps TP2 P2P exchange via in-band `-0.0` NVLink IPC (0-ULP).
+2. **Zero-Spill Native SM75 CUDA GDN Decode + Fused Gated RMSNorm (`sm75_gdn_decode.cu`, `qwen_gdn_linear_attn.py`)**: Turing-tuned recurrent linear-attention kernel (`2x4=8 CS`, zero register spills, `lane==0` scalar gating, hoisted SMEM atomics, strided hybrid KV layout) fusing `T=1` Gated RMSNorm and reaching 98% of physical HBM bandwidth.
+3. **Native SM75 NVFP4 MoE + Multi-Stream Shared/MoE Overlap (`sm75_nvfp4_moe.cu`, `nf12_sm75.cu`, `moe_runner.py`)**: In-place `mma.sync.aligned.m16n8k8` over Marlin-repacked NVFP4 weights; `M=1` fused single-kernel `Router+TopK+SharedGateUp` (0-ULP), `M=2..4` 1-barrier SMEM Router, and `M=2..8` multi-stream Shared+MoE overlap with inline router grouping and fused add.
+4. **0-ULP `FP16-NF12` Weight Compression + Coalesced Prefill Decoder (`nf12_sm75.cu`, `nf12_linear.py`)**: Bit-exact fixed 12-bit super-atoms + compact escape table (`0.43%–1.82%` escapes) feeding `M=1` GEMV and `mma.sync.m16n8k8` straight from registers (`711 GB/s` effective FP16 bandwidth on `lm_head`), paired with 4-warp coalesced 128B `uint4` SMEM prefill decoder (`446.3 GB/s`) and per-stream scratch isolation.
+5. **Fused `qsa_prepare`, SM75 Split-K Tuning & PR #292 WMMA Decode (`qsa_prepare.py`, `qsa.py`, `ops/qsa.py`)**: Exact IEEE-754 RNE software FP32->FP8 E4M3FN (`0 / 65,536` mismatches) collapsing 150+ launches into 10 Triton kernels, plus `num_splits=16` for `3 <= base_programs <= 24` (4x lower FP32 partial HBM traffic) and padding-only `output.zero_()`.
+6. **TP2 NVLink IPC Fused Comm Suite + Zero-Sync Async PLE (`sm75_ipc_ops.cu`, `sm75_async_ple.cu`, `ple_mmap_gather.cpp`)**: Single-kernel NVLink IPC fused `AllReduce + HC Combine + GroupedGemmaRMSNorm`, direct P2P 2D AllGather, 1-kernel TP2 `topk1`, 1-kernel DFlash2 scale-sync; GPU-enqueued pinned-memory PLE ring buffer with 262,144-slot lock-free cache and multi-miss prefetch for 32 GiB hosts.
 
 ---
 

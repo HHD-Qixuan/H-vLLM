@@ -2,75 +2,81 @@
 
 [English](qwen4-2x2080ti-tp2-optimization.md) | 简体中文
 
-基于上游 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（已同步至 `v0.3.5-post4`）和官方 [vLLM](https://github.com/vllm-project/vllm)（`v0.34.0`），合入 `@cghgoe` 的 [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292)（`933d945a`）。全部 7 组新增 SM75 CUDA 扩展在 `docker/sm75/qwen4/build-sm75.py` 中以 `-O3` 编译且严禁 `--use_fast_math`，保证精确 IEEE-754 算术与 FP32 累加，上游许可证与署名完整保留。
+基于上游 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（已同步至 `v0.3.5-post4`）和官方 [vLLM](https://github.com/vllm-project/vllm)（`v0.34.0`），合入 `@cghgoe` 的 [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292)（`933d945a`）。全部 8 组新增 SM75 CUDA 扩展在 `docker/sm75/qwen4/build-sm75.py` 中以 `-O3` 编译且严禁 `--use_fast_math`，保证精确 IEEE-754 算术与 FP32 累加，上游许可证与署名完整保留。
 
 ## 1. 测试环境与对照基线
 
 - 硬件：`2x RTX 2080 Ti 22GB`（SM75，NVLink NV2，TP2，功耗墙锁定 `250 W`），`AMD EPYC 7302 16-Core`，`31.17 GiB` 内存。
 - 权重：`RadixArk/Qwen4-35B-A3B-NVFP4`（含 19.1 GiB PLE 表）+ `RadixArk/Qwen4-35B-A3B-Dflash2`，FP8 KV，DFlash2 `K=7`。
 - 上游基线：未改动的 `weicj/vLLM-2080Ti-Definitive v0.3.5-post4`（按上游 `2x2080Ti 4x262K` 配置默认开启 `VLLM_SM75_PREFER_HUMMING=1`、`KV_CACHE_LAYOUT=BLNHC`、`MAX_BATCHED_TOKENS=4096`、`VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32`，同样预热 PLE 页缓存）。
-- 当前优化版：基于 `v0.3.5-post4` 通过 `docker/sm75/Dockerfile.qwen4-tp2-overlay` 构建的不可变镜像，使用 `MOE_BACKEND=marlin`（激活原生 `sm75_nvfp4_moe_ext`）、`NF12 all_dense + HC=1`、`147k` 裁剪草稿头与全套 Phase 1/2 无损内核。
+- 当前最新版（`v0.3.5-post4-opt3`）：基于 `v0.3.5-post4` 通过 `docker/sm75/Dockerfile.qwen4-tp2-overlay` 构建的不可变镜像，使用 `MOE_BACKEND=marlin`（激活原生 `sm75_nvfp4_moe_ext`）、`NF12 all_dense + HC=1`、`147k` 裁剪草稿头与全套 Phase 1/2/3 无损内核。
 
-## 2. 上游 `v0.3.5-post4` vs 当前优化版同机实测
+## 2. 上游 `v0.3.5-post4` vs 当前最新版 `v0.3.5-post4-opt3` 同机实测
 
 ### 2.1 开启 DFlash2 投机解码（`T=8`，`K=7`）
 
-| 场景 | 上游原版 `v0.3.5-post4` (PP / TG / 单步 / AL) | 当前优化版 (PP / TG / 单步 / AL) | Decode 增益 |
+| 场景 | 上游原版 `v0.3.5-post4` (PP / TG / 单步 / AL) | 当前最新版 `v0.3.5-post4-opt3` (PP / TG / 单步 / AL) | Decode 增益 |
 | --- | ---: | ---: | ---: |
-| 合成 4K / 128 | `6247.3` / `414.19` / `19.16 ms` / `8.00` | `6409.6` / `607.89` / `13.06 ms` / `8.00` | `+46.8%` |
-| 合成 32K / 512 | `5450.5` / `414.08` / `19.28 ms` / `8.00` | `5893.2` / `617.07` / `12.94 ms` / `8.00` | `+49.0%` |
-| 真实代码 4K / 512 | `5550.0` / `226.93` / `19.41 ms` / `4.47` | `5420.8` / `346.38` / `13.41 ms` / `4.67` | `+52.6%` |
-| 真实代码 32K / 512 | `5326.8` / `228.68` / `19.77 ms` / `4.52` | `5785.3` / `322.36` / `13.32 ms` / `4.32` * | `+41.0%` |
-| 中文技术 4K / 512 | `5759.3` / `144.66` / `19.20 ms` / `2.79` | `5579.5` / `212.70` / `13.20 ms` / `2.81` | `+47.0%` |
-| 4 并发代码（4K / 256） | `5360.3` / `264.27` / `67.10 ms` / `4.44` | `5800.6` / `462.99` / `39.67 ms` / `4.60` | `+75.2%` |
-| 可用 KV 池 | `6.40 GiB / 841,791 tokens`（`3.21x` @ 262K） | `5.34 GiB / 685,730 tokens`（`2.62x` @ 262K） | `-1.06 GiB` |
+| 合成 4K / 128 | `6247.3` / `414.19` / `19.16 ms` / `8.00` | `6537.5` / `635.17` / `12.49 ms` / `8.00` | `+53.4%` |
+| 合成 32K / 512 | `5450.5` / `414.08` / `19.28 ms` / `8.00` | `5905.1` / `646.28` / `12.35 ms` / `8.00` | `+56.1%` |
+| 真实代码 4K / 512 | `5550.0` / `226.93` / `19.41 ms` / `4.47` | `5593.1` / `378.77` / `12.85 ms` / `4.91` | `+66.9%` |
+| 真实代码 32K / 512 | `5326.8` / `228.68` / `19.77 ms` / `4.52` | `5755.3` / `351.78` / `12.74 ms` / `4.49` | `+53.8%` |
+| 中文技术 4K / 512 | `5759.3` / `144.66` / `19.20 ms` / `2.79` | `5673.3` / `200.93` / `12.59 ms` / `2.55` * | `+38.9%` |
+| 4 并发代码（4K / 256） | `5360.3` / `264.27` / `67.10 ms` / `4.44` | `5764.7` / `455.59` / `38.75 ms` / `4.42` | `+72.4%` |
+| 可用 KV 池 | `6.40 GiB / 841,791 tokens`（`3.21x` @ 262K） | `5.31 GiB / 685,730 tokens`（`2.62x` @ 262K） | `-1.09 GiB` |
 
-`*` 本轮测试后台同步下载 42GB 权重占用 SSD/页缓存使 PLE 驻留降至 66.2%；同算子独享内存满预热实测为 `349.23 tok/s`（`13.30 ms/step`）。
+`*` 单步耗时从 `19.20 ms` 降至 `12.59 ms`（`-34.4%`）；受该轮平局分叉影响 `AL` 为 `2.55`，同代码另一轮 `AL=2.81` 时为 `223.98 tok/s`（`12.54 ms/step`）。
 
 ### 2.2 关闭草稿，纯主模型解码（`T=1` 无草稿）
 
-| 场景 | 上游原版 `v0.3.5-post4` (PP / TG / 延迟) | 当前优化版 (PP / TG / 延迟) | Decode 增益 |
+| 场景 | 上游原版 `v0.3.5-post4` (PP / TG / 延迟) | 当前最新版 `v0.3.5-post4-opt3` (PP / TG / 延迟) | Decode 增益 |
 | --- | ---: | ---: | ---: |
-| 短上下文（256 / 512） | `-` / `88.97` / `11.24 ms` | `-` / `139.54` / `7.17 ms` | `+56.8%` |
-| 合成 4K / 512 | `6123.6` / `86.59` / `11.55 ms` | `6251.1` / `137.21` / `7.29 ms` | `+58.5%` |
-| 真实代码 4K / 512 | `3064.6` ** / `86.09` / `11.62 ms` | `5476.3` / `135.73` / `7.37 ms` | `+57.7%` |
-| 真实代码 32K / 512 | `5239.9` / `85.22` / `11.73 ms` | `5668.0` / `135.03` / `7.41 ms` | `+58.4%` |
-| 中文技术 4K / 512 | `5744.1` / `86.06` / `11.62 ms` | `5562.5` / `136.01` / `7.35 ms` | `+58.0%` |
-| 4 并发无草稿（4K / 256） | `5565.3` / `216.48`（单路 `54.1`） | `5929.0` / `316.30`（单路 `79.1`） | `+46.1%` |
-| 可用 KV 池 | `7.48 GiB / 1,251,832 tokens`（`4.78x` @ 262K） | `6.48 GiB / 1,084,668 tokens`（`4.14x` @ 262K） | `-1.00 GiB` |
+| 短上下文（256 / 512） | `-` / `88.97` / `11.24 ms` | `-` / `151.21` / `6.61 ms` | `+70.0%` |
+| 合成 4K / 512 | `6123.6` / `86.59` / `11.55 ms` | `6474.9` / `148.49` / `6.73 ms` | `+71.5%` |
+| 真实代码 4K / 512 | `3064.6` ** / `86.09` / `11.62 ms` | `5445.2` / `147.04` / `6.80 ms` | `+70.8%` |
+| 真实代码 32K / 512 | `5239.9` / `85.22` / `11.73 ms` | `5698.3` / `145.82` / `6.86 ms` | `+71.1%` |
+| 中文技术 4K / 512 | `5744.1` / `86.06` / `11.62 ms` | `5479.1` / `146.70` / `6.82 ms` | `+70.5%` |
+| 4 并发无草稿（4K / 256） | `5565.3` / `216.48`（单路 `54.1`） | `5970.0` / `323.77`（单路 `80.9`） | `+49.6%` |
+| 可用 KV 池 | `7.48 GiB / 1,251,832 tokens`（`4.78x` @ 262K） | `6.46 GiB / 1,080,869 tokens`（`4.12x` @ 262K） | `-1.02 GiB` |
 
 `**` 上游默认 `MAX_BATCHED_TOKENS=4096`，4K 代码样本 4,119 tokens 触发 2 段分块与首次 JIT。
 
 ### 2.3 KL 一致性与功能验收（直接对比上游 `v0.3.5-post4`）
 
-| 对比组合 | `kl_en` (一致 / `step0_kl` / `agree_mean_kl`) | `kl_code` (一致 / `step0_kl` / `agree_mean_kl`) | `kl_zh` (一致 / `step0_kl` / `agree_mean_kl`) |
+| 对比组合 | `kl_en` (一致 / `step0_kl` / 前缀 `mean_kl`) | `kl_code` (一致 / `step0_kl` / `mean_kl`) | `kl_zh` (一致 / `step0_kl` / `mean_kl`) |
 | --- | --- | --- | --- |
-| 当前 `T=8` vs 上游 `v0.3.5-post4 T=8` | `16/16` / `1.38e-2` / `7.90e-3` | `16/16` / `4.90e-6` / `1.90e-4` | `16/16` / `9.55e-4` / `2.92e-3` |
-| 当前 `T=1` vs 上游 `v0.3.5-post4 T=1` | `7/16` / `4.58e-3` / `7.98e-3` | `16/16` / `4.05e-7` / `8.80e-5` | `16/16` / `5.67e-3` / `3.07e-3` |
-| 当前 `T=8` vs 当前 `T=1`（投机等价） | `16/16` / `0.00e+0` / `3.94e-3` | `16/16` / `2.50e-6` / `2.45e-4` | `16/16` / `0.00e+0` / `1.54e-3` |
-| 上游 `T=8` vs 上游 `T=1`（参考） | `7/16` / `2.45e-3` / `4.30e-3` | `16/16` / `3.24e-7` / `2.57e-4` | `16/16` / `5.63e-3` / `1.88e-3` |
+| 当前 `T=8` vs 上游 `v0.3.5-post4 T=8` | `6/16` / `1.66e-2` / `6.44e-3` | `16/16` / `1.13e-6` / `1.45e-4` | `16/16` / `4.58e-3` / `3.34e-3` |
+| 当前 `T=1` vs 上游 `v0.3.5-post4 T=1` | `6/16` / `6.35e-3` / `6.84e-3` | `16/16` / `7.07e-7` / `4.75e-5` | `16/16` / `1.49e-2` / `4.53e-3` |
+| 当前 `T=8` vs 当前 `T=1`（投机等价） | `7/16` / `0.00e+0` / `8.11e-4` | `16/16` / `1.59e-6` / `3.36e-4` | `16/16` / `0.00e+0` / `1.10e-4` |
+| 上游 `T=8` vs 上游 `T=1`（参考） | `7/16` / `2.23e-3` / `4.74e-3` | `16/16` / `3.23e-7` / `2.71e-4` | `16/16` / `5.12e-3` / `1.97e-3` |
 
-功能验收（`v0.3.5-post4-phase2` 无外挂镜像）：
+功能验收（`v0.3.5-post4-opt3` 无外挂镜像）：
 - 思考模式（`enable_thinking=True`，`reasoning-parser qwen4`）：PASS（`reasoning_chars=106`，准确解出 `86.25`）。
 - 工具调用（`tool-call-parser qwen4`）：PASS（准确生成 `query_gpu_telemetry({"host": "gpu-node-02", "device_index": 2})`）。
-- 真 >64K 大海捞针（`66,752` prompt tokens）：PASS（精确召回 `TITAN-9472-COBALT`，耗时 `11.93 s`，端到端约 `5595.1 tok/s`）。
+- 真 >64K 大海捞针（`66,752` prompt tokens）：PASS（精确召回 `TITAN-9472-COBALT`，耗时 `12.29 s`，端到端约 `5431.8 tok/s`）。
 
-## 3. 核心无损优化清单
+### 2.4 稳态 CUPTI 瓶颈拆解（`v0.3.5-post4-opt3`）
 
-1. **原生 SM75 Warp 特化 Tensor Core NVFP4 MoE**（`sm75_nvfp4_moe.cu`、`marlin_moe.py`、`moe_runner.py`）：直接原地读取 Marlin 重排权重与 `S0E5M3` scale，不增权重显存，基于 `mma.sync.aligned.m16n8k8` 实现小批核（`M=1` 较 Marlin 快 `2.24x`、`M=8` 快 `1.28x`）。
-2. **0-ULP 逐比特无损权重压缩 `FP16-NF12` 及融合路由/共享专家/合并解码**（`nf12_sm75.cu`、`nf12_linear.py`、`gate_linear.py`、`qwen2_moe.py`）：
-   - 定长 12-bit 超原子加逃逸表（逃逸率 `0.43%–1.82%`，压缩比 `75.4%–76.8%`，100% 逐比特可逆），寄存器内零分支直连 `M=1` GEMV 与 `mma.sync.m16n8k8`（`lm_head` 等效带宽 `711 GB/s`，超过 2080 Ti 物理 `616 GB/s` 峰值）；
-   - 融合 NF12 单核 `Router+TopK(256, k=8)` 与双核原地累加 `Shared Expert`（`nf12_gate_up_silu` + `nf12_down_scaled_add`）；
-   - 修复多流写覆盖竞态：按 `(dev_idx, stream_id)` 隔离 `_NF12_SCRATCH`（保留 `_NF12_WS` 按 `dev_idx` 兼容 CUDA Graph），消除 `GateLinear`（`default_stream`）与 `shared_experts`（`aux_stream`）在 `M>32` 的并发覆盖；
-   - 4-warp 共享内存暂存（`smem[4][16][36]`）合并 128B `uint4` Prefill 解码核（`446.3 GB/s`，0-ULP）。
-3. **SM75 FP16 融合 `qsa_prepare` 与精确软件 FP8 E4M3FN 写入**（`qsa_prepare.py`、`qsa.py`、`qsa_indexer.py`）：以 exact IEEE-754 RNE 饱和软件转换（全部 65,536 种 FP16 位型 0 误差）替代不支持 SM75 的硬件 FP8 指令，10 层 QSA 准备从 `0.361 -> 0.026 ms`（`14.16x` @ `T=1`）与 `0.445 -> 0.061 ms`（`7.30x` @ `T=8`）。
-4. **TP2 NVLink IPC 融合通信族**（`sm75_ipc_ops.cu`、`sm75_ipc_bridge.py`、`hyperconnection.py`、`dflash2_sm75.py`、`dflash2_pruned_vocab.py`）：单核融合 `AllReduce + HC Combine + GroupedGemmaRMSNorm`（带内 `+0.0 -> -0.0` 哨兵）、直连 P2P 2D AllGather、单核 TP2 `topk1`、单核 DFlash2 scale 同步（`2.58 us/次`）及 `_dflash2_grouped_conv_kernel` 内折叠 `1/32` 缩放。
-5. **零同步 GPU 触发异步 PLE 工作线程**（`sm75_async_ple.cu`、`ple_mmap_gather.cpp`、`model_state.py`）：pinned-memory 环形队列由 GPU 核直接触发后台 PLE 查表并写回显存，262,144 槽位（`35.6 MB/进程`）无锁热行缓存 + `num_miss >= 2` 并发预取 + 单核 `_prepare_ngram_context`。
-6. **SM75 融合 FP16 HC v3、GDN 跨步零拷贝与 2 核贪心拒绝采样**（`sm75_hc.cu`、`sm75_moe_ops.cu`、`fused_sigmoid_gating.py`、`qwen_gdn_linear_attn.py`、`rejection_sampler.py`）：81 层 HC 全 FP32 累加单核融合（相对 FP64 误差优于 cuBLAS FP16 累加 4–16 倍）；GDN `in_proj_qkvz+ba` 零显存合并 + 跨步门控 RMSNorm + 跨步零拷贝消除 60 次拷贝启动（`T=1..32` 0-ULP）；`is_padding` 感知确定性 MoE `topk+align`；2 核贪心拒绝采样快路径；合入 PR #292 WMMA QSA 解码核进 CUDA Graph。
-7. **与上游 `v0.3.5-post4` 同步说明**：同步了 Humming NVFP4 溢出修复与可选 NVFP4 KV QSA 兼容层；因双 2080 Ti 上本仓库的 `MOE_BACKEND=marlin` + `sm75_nvfp4_moe_ext` 解码与预填充均明显快于上游默认 Humming 路径，示例配置默认保持 `MOE_BACKEND=marlin`。
+- `T=1` 无草稿：端到端 `6.61 ms/tok`，GPU 实际忙碌 `6.559 ms`，宿主机 Python/调度额外开销仅 **`0.05 ms`（0.8%）**。
+- `T=8` DFlash2：单步端到端 `12.35–12.49 ms`，GPU 实际跨度 `12.35–12.45 ms`，宿主机开销仅 **`~0.14 ms`（1.1%）**；GDN 30 层合计 `0.544 ms`（达 HBM 物理带宽上限 98%），`lm_head` 达物理上限 93%。
+
+## 3. 核心无损优化清单（累计 3 阶段）
+
+1. **TP2 流水线重叠 NF12 HyperConnection（`nf12_sm75.cu`、`sm75_ipc_ops.cu`、`hyperconnection.py`、`model.py`）**：将 80 层 HC 稠密矩阵与 TP2 通信按 `up_warps=4` 切分，借带内 `-0.0` NVLink IPC 实现跨卡收发与计算流水线重叠（0-ULP，可由 `VLLM_SM75_HC_TP2=0` 关闭）。
+2. **零寄存器溢出原生 SM75 CUDA GDN 解码与门控 RMSNorm 融合核（`sm75_gdn_decode.cu`、`qwen_gdn_linear_attn.py`）**：用 `cfg=2`（`2x4=8 CS`）、`lane==0` 标量门控与提升的 SMEM 原子累加实现零溢出 Turing CUDA 递归核，原生兼容混合 KV 跨步状态（`ssm_state.stride(1)==16384`）与 FP16/FP32 `norm_w`，`T=1` 单核融合 Gated RMSNorm，`T>1` 走并行 RMSNorm（可由 `VLLM_SM75_GDN_CUDA=0` 关闭）。
+3. **原生 SM75 NVFP4 MoE、多流 Shared+MoE 重叠与单流 Router 融合（`sm75_nvfp4_moe.cu`、`nf12_sm75.cu`、`marlin_moe.py`、`moe_runner.py`、`qwen2_moe.py`）**：
+   - 原地读取 Marlin 重排 NVFP4 权重与 `S0E5M3` scale（`mma.sync.aligned.m16n8k8`，不增权重显存，`M=1` 较 Marlin 快 `2.24x`、`M=8` 快 `1.28x`）；
+   - `M=1` 单流融合单核 `nf12_router_shared_gate_up_m1`（0-ULP，40 层省 `0.174 ms`）；
+   - `M=2..4` 单屏障 SMEM 路由核 `nf12_router_topk_softmax_1bar_256_k8`；
+   - `2 <= M <= 8` 启用多流 Shared+MoE 重叠、内联路由分组与 MoE 尾部原地融合累加（`M=1` 保持单流避免事件同步开销）。
+4. **0-ULP 逐比特无损权重压缩 `FP16-NF12` 及合并 Prefill 解码核（`nf12_sm75.cu`、`nf12_linear.py`）**：定长 12-bit 超原子加紧凑逃逸表（逃逸率 `0.43%–1.82%`，压缩比 `75.4%–76.8%`，100% 逐比特可逆），寄存器内零分支直连 `M=1` GEMV 与 `mma.sync.m16n8k8`（`lm_head` 等效带宽 `711 GB/s`，突破 2080 Ti 物理 `616 GB/s`）；按 `(dev_idx, stream_id)` 隔离 `_NF12_SCRATCH` 并以 4-warp 128B `uint4` 合并解码核（`446.3 GB/s`）兼顾 Prefill。
+5. **QSA 融合准备、SM75 `num_splits=16` 调优与条件补零（`qsa_prepare.py`、`qsa.py`、`ops/qsa.py`、`qsa_indexer.py`）**：exact IEEE-754 RNE 饱和软件 FP8 转换（65,536 种 FP16 位型 0 误差）将 10 层 150+ 次启动合为 10 次 Triton 启动；`3 <= base_programs <= 24` 将 SM75 QSA `num_splits` 从 64 降至 16（FP32 中间显存流量减为 1/4，10 层 `T=8` 省 `0.093 ms`），且仅当存在 padding 行时执行 `output[num_tokens:].zero_()`。
+6. **TP2 NVLink IPC 融合通信族 + 零同步 GPU 触发异步 PLE（`sm75_ipc_ops.cu`、`sm75_async_ple.cu`、`ple_mmap_gather.cpp`）**：单核融合 `AllReduce + HC Combine + GroupedGemmaRMSNorm`、直连 P2P 2D AllGather、单核 TP2 `topk1`、单核 DFlash2 scale 同步（`2.58 us/次`）；GPU 触发 pinned-memory 环形队列后台 PLE 查表 + 262,144 槽位无锁热行缓存 + 并发预取，32 GiB 主机无需 `cpu_offload`。
+7. **SM75 融合 FP16 HC v3、GDN 跨步零拷贝与 2 核贪心拒绝采样（`sm75_hc.cu`、`sm75_moe_ops.cu`、`fused_sigmoid_gating.py`、`rejection_sampler.py`）**：全 FP32 累加单核融合 HC v3；GDN 跨步零拷贝消除 60 次拷贝；`is_padding` 感知确定性 MoE `topk+align`；2 核贪心拒绝采样快路径；合入 PR #292 WMMA QSA 解码核进 CUDA Graph。
 
 ## 4. 试过但退化/回退/默认关闭的项
 
+- **Track 3 `sm75_nvfp4_moe` 激进双缓冲/高寄存器变体**：实测在 Turing 寄存器预算下反而降速，已完整回滚。
 - **`nf12_hc_up_gate_mix_mma_k256_fast`**：实测慢于原有 4-warp HC MMA 版本，已回滚。
 - **Prefill `N/2` 双流重叠解码（`nf12_linear.py`）**：引入 160 次事件同步与 80 次小矩阵拆分，使 `dflash2` Prefill 慢 `50–200 tok/s`，已回滚，仅保留单次 128B `uint4` 合并解码核。
 - **GPU Suffix 跳过草稿前向（`skip` 模式）**：触发 `.item()` 同步并脱离 CUDA Graph，单步退化 `+1.30 ms`，已回滚；零同步混合模式保留为可选环境变量 `VLLM_SM75_HYBRID_SUFFIX_MODE=blend`（默认 `off`）。

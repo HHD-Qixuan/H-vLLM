@@ -28,6 +28,11 @@ constexpr int kHcCount = 4;
 constexpr int kNumAgSlots = 2;
 constexpr int kAgGridCtas = 68;
 constexpr int kNumTopkSlots = 4;
+constexpr int kNumHcLrSlots = 4;
+constexpr int kMaxHcTokens = 32;
+constexpr int kHcHalfRank = 128;
+constexpr int kHcHalfHidden = 1024;
+constexpr int kHcUpCtas = 64;
 
 struct IpcLayout {
     size_t small_data_off;   // [2][64 * 2048] half (zero-initialized for in-band -0.0 polling)
@@ -36,6 +41,8 @@ struct IpcLayout {
     size_t topk_data_off;    // [4][64 * 16] uint8
     size_t topk_flag_off;    // [4] uint32
     size_t scale_data_off;   // [2][64] uint32 (zero-initialized for in-band 0u sentinel)
+    size_t hc_lr_data_off;   // [4][32 * 128] half (zero-initialized for in-band -0.0 polling)
+    size_t hc_out_data_off;  // [2][32 * 1024] half (zero-initialized for in-band -0.0 polling)
     size_t total_bytes;
 };
 
@@ -58,6 +65,10 @@ IpcLayout make_layout(size_t max_ag_bytes) {
     off += align256(static_cast<size_t>(kNumTopkSlots) * sizeof(uint32_t));
     l.scale_data_off = off;
     off += align256(static_cast<size_t>(kNumSmallEpochs) * kMaxSmallTokens * sizeof(uint32_t));
+    l.hc_lr_data_off = off;
+    off += align256(static_cast<size_t>(kNumHcLrSlots) * kMaxHcTokens * kHcHalfRank * sizeof(half));
+    l.hc_out_data_off = off;
+    off += align256(static_cast<size_t>(kNumSmallEpochs) * kMaxHcTokens * kHcHalfHidden * sizeof(half));
     l.total_bytes = off;
     return l;
 }
@@ -83,6 +94,8 @@ struct IpcState {
     uint32_t* d_ag_seq = nullptr;
     uint32_t* d_topk_seq = nullptr;
     uint32_t* d_scale_epoch = nullptr;
+    uint32_t* d_hc_down_seq = nullptr;
+    uint32_t* d_hc_up_seq = nullptr;
 
     void cleanup() {
         if (peer_opened && peer_base != nullptr) {
@@ -99,6 +112,8 @@ struct IpcState {
         if (d_ag_seq != nullptr) { cudaFree(d_ag_seq); d_ag_seq = nullptr; }
         if (d_topk_seq != nullptr) { cudaFree(d_topk_seq); d_topk_seq = nullptr; }
         if (d_scale_epoch != nullptr) { cudaFree(d_scale_epoch); d_scale_epoch = nullptr; }
+        if (d_hc_down_seq != nullptr) { cudaFree(d_hc_down_seq); d_hc_down_seq = nullptr; }
+        if (d_hc_up_seq != nullptr) { cudaFree(d_hc_up_seq); d_hc_up_seq = nullptr; }
     }
 
     ~IpcState() { cleanup(); }
@@ -585,6 +600,12 @@ py::bytes alloc_workspace(int rank, int local_dev, int64_t max_ag_bytes) {
     TORCH_CHECK(cudaMalloc(&g_ipc.d_scale_epoch, kMaxSmallTokens * sizeof(uint32_t)) == cudaSuccess);
     TORCH_CHECK(cudaMemset(g_ipc.d_scale_epoch, 0, kMaxSmallTokens * sizeof(uint32_t)) == cudaSuccess);
 
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_hc_down_seq, sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMemset(g_ipc.d_hc_down_seq, 0, sizeof(uint32_t)) == cudaSuccess);
+
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_hc_up_seq, kHcUpCtas * sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMemset(g_ipc.d_hc_up_seq, 0, kHcUpCtas * sizeof(uint32_t)) == cudaSuccess);
+
     cudaIpcMemHandle_t handle{};
     TORCH_CHECK(cudaIpcGetMemHandle(&handle, g_ipc.local_base) == cudaSuccess);
     g_ipc.allocated = true;
@@ -618,6 +639,19 @@ bool open_peer_handle(int peer_dev, const std::string& handle_bytes) {
 
 bool is_ready() { return g_ipc.allocated && g_ipc.peer_opened; }
 void shutdown_ipc() { g_ipc.cleanup(); }
+
+std::tuple<int64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t> get_hc_tp2_ptrs() {
+    TORCH_CHECK(g_ipc.peer_opened, "sm75_ipc_ops peer not initialized");
+    return {
+        static_cast<int64_t>(g_ipc.rank),
+        reinterpret_cast<uint64_t>(g_ipc.peer_base + g_ipc.layout.hc_lr_data_off),
+        reinterpret_cast<uint64_t>(g_ipc.local_base + g_ipc.layout.hc_lr_data_off),
+        reinterpret_cast<uint64_t>(g_ipc.peer_base + g_ipc.layout.hc_out_data_off),
+        reinterpret_cast<uint64_t>(g_ipc.local_base + g_ipc.layout.hc_out_data_off),
+        reinterpret_cast<uint64_t>(g_ipc.d_hc_down_seq),
+        reinterpret_cast<uint64_t>(g_ipc.d_hc_up_seq),
+    };
+}
 
 std::tuple<torch::Tensor, torch::Tensor> ipc_allreduce_hc_combine_norm(
     torch::Tensor x_local,
@@ -806,4 +840,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("ipc_allgather_2d", &ipc_allgather_2d);
     m.def("ipc_tp2_topk1_reduce", &ipc_tp2_topk1_reduce);
     m.def("ipc_tp2_dflash2_sync_scales", &ipc_tp2_dflash2_sync_scales);
+    m.def("get_hc_tp2_ptrs", &get_hc_tp2_ptrs);
 }

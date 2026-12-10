@@ -277,6 +277,7 @@ __global__ void __launch_bounds__(NWARPS * 32) nvfp4_moe_m1_w2_e1_kernel(
     const float* __restrict__ topk_weights,// [1, topk]
     float* __restrict__ ws_fp32,           // [topk, K]
     int32_t* __restrict__ tile_done,       // [K/64]
+    const half* __restrict__ shared_out,   // optional [1, K]
     half* __restrict__ out,                // [1, K]
     int K,
     int N,
@@ -363,7 +364,11 @@ __global__ void __launch_bounds__(NWARPS * 32) nvfp4_moe_m1_w2_e1_kernel(
             for (int ks = 0; ks < 8; ++ks) {
                 total += ld_global_cg(ws_fp32 + static_cast<size_t>(ks) * K + (n_tile << 6) + i);
             }
-            out[(n_tile << 6) + i] = __float2half(total);
+            half h_out = __float2half(total);
+            if (shared_out != nullptr) {
+                h_out = __hadd(h_out, shared_out[(n_tile << 6) + i]);
+            }
+            out[(n_tile << 6) + i] = h_out;
         }
         __syncthreads();
         if (tid == 0) atomicExch(tile_done + n_tile, 0);
@@ -380,6 +385,7 @@ __global__ void __launch_bounds__(EXP_PER_CTA * 32) nvfp4_moe_m1_w2_mma_kernel(
     const float* __restrict__ topk_weights,
     float* __restrict__ ws_fp32,
     int32_t* __restrict__ tile_done,
+    const half* __restrict__ shared_out,
     half* __restrict__ out,
     int K,
     int N,
@@ -445,7 +451,11 @@ __global__ void __launch_bounds__(EXP_PER_CTA * 32) nvfp4_moe_m1_w2_mma_kernel(
             float sum = s_red[0][tid];
             #pragma unroll
             for (int w = 1; w < 8; ++w) sum += s_red[w][tid];
-            out[(n_tile << 6) + tid] = __float2half(sum);
+            half h_out = __float2half(sum);
+            if (shared_out != nullptr) {
+                h_out = __hadd(h_out, shared_out[(n_tile << 6) + tid]);
+            }
+            out[(n_tile << 6) + tid] = h_out;
         }
     } else {
         for (int i = tid; i < 64; i += EXP_PER_CTA * 32) {
@@ -471,7 +481,11 @@ __global__ void __launch_bounds__(EXP_PER_CTA * 32) nvfp4_moe_m1_w2_mma_kernel(
                 for (int s = 0; s < num_splits; ++s) {
                     total += ld_global_cg(ws_fp32 + static_cast<size_t>(s) * K + (n_tile << 6) + i);
                 }
-                out[(n_tile << 6) + i] = __float2half(total);
+                half h_out = __float2half(total);
+                if (shared_out != nullptr) {
+                    h_out = __hadd(h_out, shared_out[(n_tile << 6) + i]);
+                }
+                out[(n_tile << 6) + i] = h_out;
             }
             __syncthreads();
             if (tid == 0) atomicExch(tile_done + n_tile, 0);
@@ -842,6 +856,7 @@ __global__ void __launch_bounds__(128) nvfp4_moe_smallm_w2_mma_kernel(
 
 __global__ void fp32_to_fp16_and_zero_kernel(
     float* __restrict__ buf_fp32,
+    const half* __restrict__ shared_out,
     half* __restrict__ out_fp16,
     int total_elems
 ) {
@@ -851,6 +866,11 @@ __global__ void fp32_to_fp16_and_zero_kernel(
     *reinterpret_cast<float4*>(buf_fp32 + idx) = make_float4(0.f, 0.f, 0.f, 0.f);
     half2 h01 = __floats2half2_rn(v.x, v.y);
     half2 h23 = __floats2half2_rn(v.z, v.w);
+    if (shared_out != nullptr) {
+        const uint2 sh = *reinterpret_cast<const uint2*>(shared_out + idx);
+        h01 = __hadd2(h01, *reinterpret_cast<const half2*>(&sh.x));
+        h23 = __hadd2(h23, *reinterpret_cast<const half2*>(&sh.y));
+    }
     uint2 packed;
     packed.x = *reinterpret_cast<const uint32_t*>(&h01);
     packed.y = *reinterpret_cast<const uint32_t*>(&h23);
@@ -872,7 +892,9 @@ void nvfp4_moe_m1_fused(
     torch::Tensor ws_fp32,
     torch::Tensor tile_done,
     int split_k_w13,
-    int w2_mode
+    int w2_mode,
+    c10::optional<torch::Tensor> shared_out_opt = c10::nullopt,
+    uint64_t wait_event_ptr = 0ULL
 ) {
     const int K = static_cast<int>(x.size(1));
     const int N = static_cast<int>(inter_buf.size(1));
@@ -936,43 +958,50 @@ void nvfp4_moe_m1_fused(
     const uint8_t* s2_ptr = reinterpret_cast<const uint8_t*>(s2.data_ptr());
     const float* g2_ptr = g2.data_ptr<float>();
     const float* w_ptr = topk_weights.data_ptr<float>();
+    const half* shared_ptr = (shared_out_opt.has_value() && shared_out_opt->defined())
+        ? reinterpret_cast<const half*>(shared_out_opt->data_ptr<at::Half>())
+        : nullptr;
     half* out_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
+
+    if (wait_event_ptr != 0ULL) {
+        TORCH_CHECK(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(wait_event_ptr), 0) == cudaSuccess);
+    }
 
     // w2_mode: 8, 4, 2, 1 (e1/nw2), 14 (e1/nw4), 18 (e1/nw8)
     if (w2_mode == 8) {
         dim3 grid2(K >> 6, 1);
         nvfp4_moe_m1_w2_mma_kernel<8><<<grid2, 256, 0, stream>>>(
-            inter_ptr, w2_ptr, s2_ptr, g2_ptr, ids_ptr, w_ptr, nullptr, nullptr, out_ptr, K, N, E
+            inter_ptr, w2_ptr, s2_ptr, g2_ptr, ids_ptr, w_ptr, nullptr, nullptr, shared_ptr, out_ptr, K, N, E
         );
     } else if (w2_mode == 4) {
         dim3 grid2(K >> 6, 2);
         nvfp4_moe_m1_w2_mma_kernel<4><<<grid2, 128, 0, stream>>>(
             inter_ptr, w2_ptr, s2_ptr, g2_ptr, ids_ptr, w_ptr,
-            ws_fp32.data_ptr<float>(), tile_done.data_ptr<int32_t>(), out_ptr, K, N, E
+            ws_fp32.data_ptr<float>(), tile_done.data_ptr<int32_t>(), shared_ptr, out_ptr, K, N, E
         );
     } else if (w2_mode == 2) {
         dim3 grid2(K >> 6, 4);
         nvfp4_moe_m1_w2_mma_kernel<2><<<grid2, 64, 0, stream>>>(
             inter_ptr, w2_ptr, s2_ptr, g2_ptr, ids_ptr, w_ptr,
-            ws_fp32.data_ptr<float>(), tile_done.data_ptr<int32_t>(), out_ptr, K, N, E
+            ws_fp32.data_ptr<float>(), tile_done.data_ptr<int32_t>(), shared_ptr, out_ptr, K, N, E
         );
     } else if (w2_mode == 1) {
         dim3 grid2(K >> 6, 8);
         nvfp4_moe_m1_w2_e1_kernel<2><<<grid2, 64, 0, stream>>>(
             inter_ptr, w2_ptr, s2_ptr, g2_ptr, ids_ptr, w_ptr,
-            ws_fp32.data_ptr<float>(), tile_done.data_ptr<int32_t>(), out_ptr, K, N, E
+            ws_fp32.data_ptr<float>(), tile_done.data_ptr<int32_t>(), shared_ptr, out_ptr, K, N, E
         );
     } else if (w2_mode == 14) {
         dim3 grid2(K >> 6, 8);
         nvfp4_moe_m1_w2_e1_kernel<4><<<grid2, 128, 0, stream>>>(
             inter_ptr, w2_ptr, s2_ptr, g2_ptr, ids_ptr, w_ptr,
-            ws_fp32.data_ptr<float>(), tile_done.data_ptr<int32_t>(), out_ptr, K, N, E
+            ws_fp32.data_ptr<float>(), tile_done.data_ptr<int32_t>(), shared_ptr, out_ptr, K, N, E
         );
     } else {
         dim3 grid2(K >> 6, 8);
         nvfp4_moe_m1_w2_e1_kernel<8><<<grid2, 256, 0, stream>>>(
             inter_ptr, w2_ptr, s2_ptr, g2_ptr, ids_ptr, w_ptr,
-            ws_fp32.data_ptr<float>(), tile_done.data_ptr<int32_t>(), out_ptr, K, N, E
+            ws_fp32.data_ptr<float>(), tile_done.data_ptr<int32_t>(), shared_ptr, out_ptr, K, N, E
         );
     }
 }
@@ -993,7 +1022,10 @@ void nvfp4_moe_smallm_fused(
     torch::Tensor acc_fp32,
     torch::Tensor ws_fp32,
     torch::Tensor tile_done,
-    int w13_mode
+    int w13_mode,
+    c10::optional<torch::Tensor> shared_out_opt = c10::nullopt,
+    uint64_t wait_event_ptr = 0ULL,
+    bool skip_group = false
 ) {
     const int M = static_cast<int>(x.size(0));
     const int K = static_cast<int>(x.size(1));
@@ -1011,11 +1043,13 @@ void nvfp4_moe_smallm_fused(
     int32_t* packed_pairs = meta + 192;
     int32_t* num_unique = meta + 256;
 
-    group_experts_smallm_fast_kernel<<<1, 64, 0, stream>>>(
-        topk_ids.data_ptr<int32_t>(),
-        unique_exps, group_start, group_len, packed_pairs, num_unique,
-        total_pairs, E
-    );
+    if (!skip_group) {
+        group_experts_smallm_fast_kernel<<<1, 64, 0, stream>>>(
+            topk_ids.data_ptr<int32_t>(),
+            unique_exps, group_start, group_len, packed_pairs, num_unique,
+            total_pairs, E
+        );
+    }
 
     // w13_mode: 0 -> SK=1, NW=4; 1 -> SK=1, NW=8; 2 -> SK=2, NW=4; 3 -> SK=4, NW=2
     if (w13_mode == 0) {
@@ -1066,11 +1100,19 @@ void nvfp4_moe_smallm_fused(
         K, N, topk
     );
 
+    if (wait_event_ptr != 0ULL) {
+        TORCH_CHECK(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(wait_event_ptr), 0) == cudaSuccess);
+    }
+
+    const half* shared_ptr = (shared_out_opt.has_value() && shared_out_opt->defined())
+        ? reinterpret_cast<const half*>(shared_out_opt->data_ptr<at::Half>())
+        : nullptr;
     const int total_out = M * K;
     const int threads = 256;
     const int blocks = ((total_out >> 2) + threads - 1) / threads;
     fp32_to_fp16_and_zero_kernel<<<blocks, threads, 0, stream>>>(
         acc_fp32.data_ptr<float>(),
+        shared_ptr,
         reinterpret_cast<half*>(out.data_ptr<at::Half>()),
         total_out
     );
@@ -1079,6 +1121,19 @@ void nvfp4_moe_smallm_fused(
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("nvfp4_moe_m1_fused", &nvfp4_moe_m1_fused);
-    m.def("nvfp4_moe_smallm_fused", &nvfp4_moe_smallm_fused);
+    m.def("nvfp4_moe_m1_fused", &nvfp4_moe_m1_fused,
+          py::arg("x"), py::arg("w1"), py::arg("s1"), py::arg("g1"),
+          py::arg("w2"), py::arg("s2"), py::arg("g2"),
+          py::arg("topk_ids"), py::arg("topk_weights"), py::arg("inter_buf"),
+          py::arg("out"), py::arg("ws_fp32"), py::arg("tile_done"),
+          py::arg("split_k_w13"), py::arg("w2_mode"),
+          py::arg("shared_out") = c10::nullopt, py::arg("wait_event_ptr") = 0ULL);
+    m.def("nvfp4_moe_smallm_fused", &nvfp4_moe_smallm_fused,
+          py::arg("x"), py::arg("w1"), py::arg("s1"), py::arg("g1"),
+          py::arg("w2"), py::arg("s2"), py::arg("g2"),
+          py::arg("topk_ids"), py::arg("topk_weights"), py::arg("inter_buf"),
+          py::arg("out"), py::arg("meta_i32"), py::arg("acc_fp32"),
+          py::arg("ws_fp32"), py::arg("tile_done"), py::arg("w13_mode"),
+          py::arg("shared_out") = c10::nullopt, py::arg("wait_event_ptr") = 0ULL,
+          py::arg("skip_group") = false);
 }
