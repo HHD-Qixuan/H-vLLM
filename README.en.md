@@ -1,386 +1,88 @@
 <!-- markdownlint-disable MD001 MD041 -->
-# vLLM 2080 Ti Definitive (Qwen4 Dual 2080 Ti Deep Lossless Speedup Fork)
+# vLLM 2080 Ti Definitive (Dual RTX 2080 Ti 22GB · Qwen4 Dedicated Lossless Fork)
 
-[简体中文（默认首页）](README.md) | [Detailed Technical Notes, Ablations & Reverts](docs/qwen4-2x2080ti-tp2-optimization.md)
+[简体中文（默认首页）](README.md) | [Detailed Technical Notes, KL Audit & Reverts](docs/qwen4-2x2080ti-tp2-optimization.md)
 
-Based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.5-post2`) and upstream [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating `@cghgoe`'s [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292) (`933d945a`) plus two phases of strictly lossless SM75 optimizations (7 custom SM75 CUDA extensions compiled without `--use_fast_math` and 0-ULP bit-exact `FP16-NF12` weight compression) for `Qwen4-35B-A3B-NVFP4` on dual RTX 2080 Ti 22GB (TP2). All upstream licenses, credits, and original docs are preserved below.
+This fork focuses exclusively on strictly lossless SM75 acceleration for **`Qwen4-35B-A3B-NVFP4` (+ `DFlash2`) on `2x RTX 2080 Ti 22GB` (NVLink, TP2)**. It is built on upstream [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (synced to `v0.3.5-post4`) and [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating `@cghgoe`'s [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292). Unrelated T10 and non-Qwen4 profiles have been pruned for clarity. All 7 added SM75 CUDA extensions compile without `--use_fast_math` (exact IEEE-754 + FP32 accumulation). All upstream licenses and attribution are preserved.
 
-## Benchmarks (2x RTX 2080 Ti 22GB, 250W, NVLink, FP8 KV)
+## Benchmarks: Upstream `v0.3.5-post4` vs Current Optimized Build
 
-Results below compare the previous fork baseline (`ckpt00_base`: `v0.3.5-post2` + PR #292 + initial 5 opts) against Phase 1 (`NF12=off` and full `NF12`) and the Phase 2 final immutable image (`all_dense + HC=1`, enabled in `tools/qwen4_2x2080ti_opt.env.example`). All kernels passed 0-ULP / FP64 operator checks, multi-reference KL and greedy token checks, 66.7K (>64K) needle retrieval, thinking parser, and tool-calling tests.
+Identical host and hardware: `2x RTX 2080 Ti 22GB` (SM75, NVLink NV2, TP2, `250 W` power limit), `AMD EPYC 7302`, `31.17 GiB` RAM, FP8 KV. Upstream baseline is unmodified `weicj/vLLM-2080Ti-Definitive v0.3.5-post4` using upstream's `2x2080Ti 4x262K` defaults (Humming MoE enabled, `BLNHC`, `MAX_BATCHED_TOKENS=4096`) with identical PLE PageCache warming for a fair comparison.
 
-### 1. DFlash2 Speculative Decoding (`K=7`, `147k` pruned draft head)
+### 1. DFlash2 Speculative Decoding (`K=7`)
 
-| Workload | Prefill | Decode | Step Latency / Mean AL | Gain vs `ckpt00_base` (Decode) |
-| --- | ---: | ---: | ---: | ---: |
-| Synthetic 4K in / 128 out | `6409.3 tok/s` | `607.7 tok/s` | `13.06 ms` / `AL=8.00` | `465.5 -> 607.7` (`+30.6%`) |
-| Synthetic 32K in / 512 out | `5897.8 tok/s` | `615.9 tok/s` | `12.96 ms` / `AL=7.98` | `471.8 -> 615.9` (`+30.5%`) |
-| Real Coding 4K in / 512 out | `5665.8 tok/s` | `345.4 tok/s` | `13.33 ms` / `AL=4.60` | `278.3 -> 345.4` (`+24.1%`, step `-25.9%`) |
-| Real Coding 32K in / 512 out | `5782.4 tok/s` | `349.2 tok/s` | `13.30 ms` / `AL=4.67` | `258.1 -> 349.2` (`+35.3%`, step `-24.8%`) |
-| Chinese Tech 4K in / 512 out | `5702.3 tok/s` | `202.5 tok/s` | `13.07 ms` / `AL=2.65` | Step `17.66 -> 13.07 ms` (`-26.0%`) |
-| Concurrent B=4 Coding (4K / 256) | `5798.8 tok/s` | `460.5 tok/s` | `39.36 ms` / `AL=4.56` | `431.0 -> 460.5` (`115.1 tok/s` per req) |
+| Workload | Upstream `v0.3.5-post4` (PP / TG / Step) | Current Optimized (PP / TG / Step) | Decode Gain |
+| --- | ---: | ---: | ---: |
+| Synthetic 4K in / 128 out | `6247.3` / `414.19 tok/s` (`19.16 ms`) | `6409.6` / `607.89 tok/s` (`13.06 ms`, `AL=8.00`) | `+46.8%` |
+| Synthetic 32K in / 512 out | `5450.5` / `414.08 tok/s` (`19.28 ms`) | `5893.2` / `617.07 tok/s` (`12.94 ms`, `AL=8.00`) | `+49.0%` |
+| Real Coding 4K in / 512 out | `5550.0` / `226.93 tok/s` (`19.41 ms`) | `5420.8` / `346.38 tok/s` (`13.41 ms`, `AL=4.67`) | `+52.6%` |
+| Real Coding 32K in / 512 out | `5326.8` / `228.68 tok/s` (`19.77 ms`) | `5785.3` / `322.36 tok/s` (`13.32 ms`, `AL=4.32`)* | `+41.0%` |
+| Chinese Tech 4K in / 512 out | `5759.3` / `144.66 tok/s` (`19.20 ms`) | `5579.5` / `212.70 tok/s` (`13.20 ms`, `AL=2.81`) | `+47.0%` |
+| Concurrent B=4 Coding (4K / 256) | `5360.3` / `264.27 tok/s` (`67.10 ms`, `66.1`/req) | `5800.6` / `462.99 tok/s` (`39.67 ms`, `115.7`/req) | `+75.2%` |
+
+`*` Measured with concurrent background 42 GB disk download reducing PLE PageCache residency to 66.2%; dedicated-RAM full-warm residency reached `349.23 tok/s` (`13.30 ms/step`).
 
 ### 2. Pure Target Decode without Draft (`T=1`, `SPEC_METHOD=none`)
 
-| Workload | `ckpt00_base` | Phase 1 (`NF12=off`) | Phase 1 Full NF12 | Phase 2 Extreme (Current) | Gain vs `ckpt00_base` |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Short (256 in / 512 out) | `89.15 tok/s` (`11.22 ms`) | `101.99 tok/s` (`9.80 ms`) | `115.50 tok/s` (`8.66 ms`) | `139.43 tok/s` (`7.17 ms`) | `+56.4%` |
-| Synthetic 4K / 512 | `88.36 tok/s` | `100.65 tok/s` | `113.91 tok/s` (`8.78 ms`) | `137.17 tok/s` (`7.29 ms`) | `+55.2%` |
-| Real Coding 4K / 32K | `88.16 / 87.16 tok/s` | `99.65 / 99.34 tok/s` | `112.27 / 112.11 tok/s` | `135.95 / 135.02 tok/s` | `+54.2% / +54.9%` |
-| Chinese Tech 4K / 512 | `87.82 tok/s` | `99.72 tok/s` | `112.42 tok/s` (`8.90 ms`) | `136.02 tok/s` (`7.35 ms`) | `+54.9%` |
-| Concurrent B=4 (4K / 256) | `241.31 tok/s` | `262.33 tok/s` | `282.73 tok/s` (`70.7` per req) | `314.73 tok/s` (`78.7` per req) | `+30.4%` |
+| Workload | Upstream `v0.3.5-post4` (PP / TG / Latency) | Current Optimized (PP / TG / Latency) | Decode Gain |
+| --- | ---: | ---: | ---: |
+| Short (256 in / 512 out) | `-` / `88.97 tok/s` (`11.24 ms`) | `-` / `139.54 tok/s` (`7.17 ms`) | `+56.8%` |
+| Synthetic 4K / 512 | `6123.6` / `86.59 tok/s` (`11.55 ms`) | `6251.1` / `137.21 tok/s` (`7.29 ms`) | `+58.5%` |
+| Real Coding 4K / 512 | `3064.6`** / `86.09 tok/s` (`11.62 ms`) | `5476.3` / `135.73 tok/s` (`7.37 ms`) | `+57.7%` |
+| Real Coding 32K / 512 | `5239.9` / `85.22 tok/s` (`11.73 ms`) | `5668.0` / `135.03 tok/s` (`7.41 ms`) | `+58.4%` |
+| Chinese Tech 4K / 512 | `5744.1` / `86.06 tok/s` (`11.62 ms`) | `5562.5` / `136.01 tok/s` (`7.35 ms`) | `+58.0%` |
+| Concurrent B=4 (4K / 256) | `5565.3` / `216.48 tok/s` (`54.1`/req) | `5929.0` / `316.30 tok/s` (`79.1`/req) | `+46.1%` |
 
-### 3. Prefill Recovery, KV Pool, and Exact Quality Verification
+`**` Upstream's default `MAX_BATCHED_TOKENS=4096` split the 4,119-token coding prompt into 2 chunks plus cold chat-4K Triton JIT.
 
-- **Prefill & KV pool**: With the coalesced 128B `uint4` NF12 prefill decoder and fused `qsa_prepare`, 4K prefill recovered above `ckpt00_base` (`T=1 S4K PP`: `6029.9 -> 6276.0 tok/s` vs `6168.2` base; `T=8 S4K PP`: `6230.1 -> 6409.3 tok/s` vs `6282.6` base), while 32K prefill stayed at `5782–5898 tok/s`. Per-stream NF12 scratch and async PLE buffers use ~`170–190 MiB/GPU`, leaving `T=1: 6.51 GiB / 1,088,467 tokens` (`4.15x` at 262K) and `T=8: 5.34 GiB / 685,730 tokens` (`2.62x` at 262K).
-- **Runtime NF12 presets**: `VLLM_SM75_NF12_MODE=all_dense / lm_head_only / off` and `VLLM_SM75_NF12_HC=1 / 0` remain runtime env toggles (code default `off`, other models untouched).
-- **Multi-reference KL & functional verification**:
-  - Vs `ckpt-pre-compress` (`NF12=off`) and `ckpt-nf12-decode-boost` (Phase 1 NF12): `48/48` (`3x 16/16`) greedy exact token match on both `T=1` and `T=8` (`kl_code step0_kl = 1.4e-6 – 2.2e-6`); `T=8 DFlash2` vs `T=1` pure decode on the final image is also `48/48` (`step0_kl = 0.0` on `kl_en` and `kl_zh`).
-  - Vs `ckpt00_base` (prior to FP32-accumulated HC v3): `kl_code` (`16/16`, `step0_kl=1.96e-6`, `mean_kl=6.74e-5`) and `kl_zh` (`16/16`, `step0_kl=2.02e-3`) match completely; `kl_en` branches at token 7 (`7/16`, `step0_kl=6.90e-3`) due to a near-tie logit flip between FP32 accumulation in HC v3 (4–16x closer to FP64) and cuBLAS FP16 accumulation.
-  - Functional checks: `66,752-token` (>64K) needle-in-a-haystack PASS (`11.93 s`, ~`5596 tok/s` end-to-end), thinking mode (`reasoning-parser qwen4`) PASS, tool calling (`tool-call-parser qwen4`) PASS.
+### 3. KL Verification vs Upstream `v0.3.5-post4`, Acceptance & Tradeoffs
 
-## Technical Methods (All Strictly Lossless)
+- **KL vs unmodified upstream `v0.3.5-post4`**:
+  - `T=8 DFlash2` vs upstream `T=8`: **`48/48`** (`16/16` exact greedy token match on `kl_en`, `kl_code`, and `kl_zh`; `kl_code step0_kl = 4.90e-6`, `mean_kl = 1.90e-4`; `kl_zh step0_kl = 9.55e-4`; `kl_en step0_kl = 1.38e-2`).
+  - `T=1` no-draft vs upstream `T=1`: `kl_code` `16/16` (`step0_kl = 4.05e-7`, `mean_kl = 8.80e-5`), `kl_zh` `16/16` (`step0_kl = 5.67e-3`); `kl_en` branches at token 7 (`7/16`, `step0_kl = 4.58e-3`), the exact same near-tie position where upstream `v0.3.5-post4`'s own `T=8` vs `T=1` diverges (`7/16`), while our `T=8` vs `T=1` agrees `48/48` (`step0_kl = 0.0` on `kl_en` and `kl_zh`).
+- **Functional acceptance**: Thinking mode (`reasoning-parser qwen4`) PASS, tool calling (`tool-call-parser qwen4`) PASS, true >64K needle retrieval (`66,752` prompt tokens) PASS (`11.93 s`, ~`5595 tok/s` end-to-end).
+- **Explicit VRAM tradeoff**: Because of `MAX_BATCHED_TOKENS=8192`, per-stream NF12 prefill scratch, and async PLE buffers, available KV cache is `T=8: 5.34 GiB / 685,730 tokens` (`2.62x` at 262K) and `T=1: 6.48 GiB / 1,084,668 tokens` (`4.14x` at 262K), compared with upstream `4096`-chunk defaults (`6.40 GiB / 841,791` and `7.48 GiB / 1,251,832`).
 
-1. **Native SM75 Warp-Specialized Tensor-Core NVFP4 MoE (`sm75_nvfp4_moe.cu`)**: Reads Marlin-repacked NVFP4 weights and `S0E5M3` scales directly in-place via `mma.sync.aligned.m16n8k8` (`2.24x` over Marlin at `M=1`, `1.28x` at `M=8`, zero extra VRAM), lifting pure `T=1` decode by `+7.9 tok/s` (`-0.52 ms`) and cutting `T=8` step time by `0.49 ms`.
-2. **SM75 FP16 Fused `qsa_prepare` with Exact Software FP8 E4M3FN (`qsa_prepare.py`, `qsa.py`, `qsa_indexer.py`)**: Replaces unsupported hardware FP8 cast with exact IEEE-754 RNE saturating software FP32->FP8 E4M3FN (`0 / 65,536` mismatches across all FP16 bit patterns), collapsing 150+ unfused QSA prepare launches into 10 Triton kernels (`14.16x` speedup at `T=1`, `7.30x` at `T=8`).
-3. **TP2 NVLink IPC Fused Comm & 1-Kernel DFlash2 Scale Sync (`sm75_ipc_ops.cu`, `sm75_ipc_bridge.py`)**: Single-kernel NVLink IPC fused `AllReduce + HC Combine + GroupedGemmaRMSNorm` (in-band `+0.0 -> -0.0` sentinel), direct P2P 2D AllGather, 1-kernel TP2 `topk1` reduce, 1-kernel DFlash2 scale-sync (`2.58 us/call`), and folded `1/32` MLP input scale in `_dflash2_grouped_conv_kernel`.
-4. **0-ULP `FP16-NF12` Weight Compression + Fused Router/Shared Expert + Coalesced Prefill Decoder (`nf12_sm75.cu`, `nf12_linear.py`)**: Fixed 12-bit super-atoms plus compact escape table (`0.43%–1.82%` escapes, bit-exact reversible) feeding `M=1` GEMV and `mma.sync.m16n8k8` directly from registers; Phase 2 adds NF12 1-kernel `Router+TopK` (`256, k=8`), 2-kernel in-place `Shared Expert`, per-stream prefill scratch (fixing concurrent `default_stream` / `aux_stream` data race), and a 4-warp SMEM-staged coalesced 128B `uint4` prefill decoder (`446.3 GB/s`, 0-ULP).
-5. **Zero-Sync GPU-Triggered Async PLE Worker & Multi-Miss Prefetch (`sm75_async_ple.cu`, `ple_mmap_gather.cpp`)**: GPU kernel enqueues PLE lookups via a pinned-memory ring buffer to a background worker thread and writes results straight back to VRAM, with a doubled 262,144-slot (`35.6 MB/worker`) lock-free cache and concurrent multi-miss prefetch for 32 GiB RAM hosts.
-6. **GDN Strided Zero-Copy & 2-Kernel Greedy Rejection Fast Path (`fused_sigmoid_gating.py`, `qwen_gdn_linear_attn.py`, `rejection_sampler.py`)**: Eliminates 60 decode copy launches (`sm75_packed_qkv_split` + `sm75_pack_ba`) via `out=` and strided indexing (0-ULP across `T=1..32`), plus a 2-kernel greedy rejection fast path for DFlash2.
-7. **Retained Phase 1 & PR #292 Foundations**: SM75 Fused FP16 HyperConnection v3 (`sm75_hc.cu`), `is_padding`-aware deterministic MoE TopK+Align (`sm75_moe_ops.cu`), PR #292 WMMA QSA decode in CUDA graphs, TP2 GDN decode unlock (`BV=8, WARPS=2, STAGES=1`), `147k` pruned draft vocab, and QSA prefill threshold `8192`.
+---
 
-## 3-Step Quick Start
+## Quick Start (2x RTX 2080 Ti 22GB)
+
+Requirements: **2x RTX 2080 Ti 22GB** (11GB 2080 Ti / 8GB 2080 cannot fit 35B weights), `>= 32 GiB` host RAM, `>= 55 GB` NVMe SSD, Linux with CUDA 13.0-compatible NVIDIA driver, Docker + Buildx + NVIDIA Container Toolkit, Python 3.
+
+Download weights:
+- Target (`~44 GB`): `RadixArk/Qwen4-35B-A3B-NVFP4`
+- Draft (`~790 MB`): `RadixArk/Qwen4-35B-A3B-Dflash2`
 
 ```bash
-docker build --platform linux/amd64 -f docker/sm75/Dockerfile.qwen4-tp2-overlay -t vllm-2080ti-qwen4-tp2-opt:v0.3.5-post2 .
+git clone -b 0.3.x https://github.com/HHD-Qixuan/vLLM-2080Ti-Definitive.git
+cd vLLM-2080Ti-Definitive
+
+# 1. Build ~1.5-min overlay directly on upstream v0.3.5-post4
+docker build --platform linux/amd64 \
+  -f docker/sm75/Dockerfile.qwen4-tp2-overlay \
+  -t vllm-2080ti-qwen4-tp2-opt:v0.3.5-post4 .
+
+# 2. Edit MODEL_DIR, DRAFT_DIR, CACHE_DIR, GPU_DEVICES and start
 cp tools/qwen4_2x2080ti_opt.env.example qwen4_2x2080ti.env
 ./tools/serve_qwen4_2x2080ti.sh start qwen4_2x2080ti.env
+
+# 3. Zero-dependency Python 3 benchmark (smoke | quick | full)
 python3 tools/bench_qwen4.py --base-url http://127.0.0.1:8080/v1 --suite quick
 ```
 
 ---
 
-## Upstream Documentation (`weicj/vLLM-2080Ti-Definitive`)
+## Technical Highlights (All Strictly Lossless)
 
-![vLLM 2080 Ti Definitive Edition cover](docs/assets/vllm-2080ti-definitive-title.jpeg)
+1. **Native SM75 Warp-Specialized Tensor-Core NVFP4 MoE (`sm75_nvfp4_moe.cu`)**: In-place `mma.sync.aligned.m16n8k8` kernel reading Marlin-repacked NVFP4 weights and `S0E5M3` scales (`2.24x` over Marlin at `M=1`, `1.28x` at `M=8`, zero extra weight VRAM).
+2. **0-ULP `FP16-NF12` Weight Compression + Fused Router/Shared Expert + Coalesced Prefill Decoder (`nf12_sm75.cu`, `nf12_linear.py`)**: Bit-exact fixed 12-bit super-atoms + compact escape table (`0.43%–1.82%` escapes) feeding `M=1` GEMV and `mma.sync.m16n8k8` straight from registers (`711 GB/s` effective FP16 bandwidth on `lm_head`), NF12 1-kernel `Router+TopK(256, k=8)`, 2-kernel in-place `Shared Expert`, per-stream prefill scratch, and 4-warp coalesced 128B `uint4` SMEM prefill decoder (`446.3 GB/s`).
+3. **SM75 FP16 Fused `qsa_prepare` with Exact Software FP8 E4M3FN (`qsa_prepare.py`, `qsa.py`, `qsa_indexer.py`)**: Exact IEEE-754 RNE software FP32->FP8 E4M3FN (`0 / 65,536` mismatches) collapsing 150+ unfused launches into 10 Triton kernels (`14.16x` @ `T=1`, `7.30x` @ `T=8`).
+4. **TP2 NVLink IPC Fused Communication Suite (`sm75_ipc_ops.cu`, `sm75_ipc_bridge.py`)**: Single-kernel NVLink IPC fused `AllReduce + HC Combine + GroupedGemmaRMSNorm` (in-band `+0.0 -> -0.0` sentinel), direct P2P 2D AllGather, 1-kernel TP2 `topk1`, 1-kernel DFlash2 scale-sync (`2.58 us/call`), and folded `1/32` scale in `_dflash2_grouped_conv_kernel`.
+5. **Zero-Sync GPU-Triggered Async PLE Worker (`sm75_async_ple.cu`, `ple_mmap_gather.cpp`)**: GPU-enqueued pinned-memory ring buffer with 262,144-slot (`35.6 MB/worker`) lock-free cache and multi-miss prefetch for 32 GiB RAM hosts.
+6. **SM75 Fused FP16 HC v3, GDN Strided Zero-Copy & 2-Kernel Greedy Rejection (`sm75_hc.cu`, `fused_sigmoid_gating.py`, `rejection_sampler.py`, `sm75_moe_ops.cu`)**: FP32-accumulated 81-layer HC v3, zero-copy GDN eliminating 60 copy launches (0-ULP), 2-kernel DFlash2 greedy rejection, and PR #292 WMMA QSA decode in CUDA graphs.
 
+---
 
-The definitive vLLM inference runtime for dual RTX 2080 Ti and other SM75 GPUs,
-including Tesla T10/T40/T4, TITAN RTX, and Quadro RTX 6000/8000.
+## Attribution & License
 
-This hardware-focused fork maintains the SM75 patches, launcher profiles, and
-validation evidence needed to reproduce these Turing inference stacks. It is
-based on upstream vLLM. Retain both the upstream license and attribution to
-`github.com/weicj` when redistributing a derivative.
-
-For usage feedback, feature requests, and community discussion, join the
-[Discord community](https://discord.gg/VFqVVySdMS).
-
-![Single-request throughput demo from 0.2.x](docs/assets/vllmspeed_dflash.gif)
-
-Current version is `v0.3.5-post2` on branch `0.3.x`, based on the official
-vLLM Docker image `vllm/vllm-openai:v0.34.0`. [Upstream release](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)
-
-This repository maintains the SM75 patches, FlashQLA extension, launcher,
-and hardware profiles.
-
-Starting with 0.3.x, deployments use Docker. Native builds are available in the [0.2.x release](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/tag/v0.2.2-post3).
-
-Release history: [CHANGELOG.md](CHANGELOG.md)
-
-## 💡 Primary GPU Architecture
-
-The runtime targets the full NVIDIA Turing GPU family (SM75, CUDA compute
-capability 7.5). Choose a tested Profile as a starting point based on VRAM
-per GPU and the number of cards.
-
-- **16 GiB per GPU** includes Tesla T10, Tesla T4, and Quadro RTX 5000. Use the
-  T10 Profile guide for your card count. [2 x T10](profiles/2xT10/README.md) · [4 x T10](profiles/4xT10/README.md) · [8 x T10](profiles/8xT10/README.md)
-- **24 GiB per GPU** includes TITAN RTX, Quadro RTX 6000, and the 24 GiB Tesla T40.
-  For a dual-GPU setup, start with the [2 x 2080 Ti Profile guide](profiles/2x2080Ti/README.md).
-
-| Metric | 2 x 2080Ti 22G | 2 x T10 16G | 4 x T10 16G |
-| --- | ---: | ---: | ---: |
-| Tensor parallelism | TP2 | TP2 | TP4 |
-| Total CUDA cores | 8,704 | 7,168 | 14,336 |
-| Total Tensor Cores | 1,088 | 896 | 1,792 |
-| Theoretical dense FP16 Tensor throughput | 227.7 TFLOPS | 182.4 TFLOPS | 364.7 TFLOPS |
-| Total VRAM | 44 GiB | 32 GiB | 64 GiB |
-| Theoretical total VRAM bandwidth | 1,232 GB/s | 806.5 GB/s | 1,613.1 GB/s |
-| Theoretical aggregate Ring All-Reduce bandwidth | 100 GB/s (NVLink NV2) | 31.5 GB/s (PCIe 3.0 x16 P2P) | 63.0 GB/s (PCIe 3.0 x16 P2P) |
-| Qwen3.8-27B total All-Reduce traffic per decoded token | 2.50 MiB | 2.50 MiB | 7.50 MiB |
-| Link transfer time lower bound per token | 26.2 µs | 83.2 µs | 124.8 µs |
-| FP16 reduction arithmetic lower bound per token | 23 ns | 29 ns | 43 ns |
-| Recommended configurations | [Profile guide](profiles/2x2080Ti/README.md) | [Profile guide](profiles/2xT10/README.md) | [Profile guide](profiles/4xT10/README.md) |
-
-## ⚡ Highlights
-
-### Qwen4-35B-A3B
-
-**December 7 update** · v0.3.5 · Test with FP8 checkpoint on 4 × T10
-
-- **Larger context** · Single-stream startup KV 424,307 → 872,261 tokens (+105.6%).
-- **Faster prefill** · Single-stream 4K/128 prefill 3,058 → 6,739 tok/s (+120.4%).
-- **Faster decode** · Single-stream 4K/128 decode 273 → 360 tok/s (+31.5%).
-- **Steadier long-context throughput** · At 100K/512 vs. 4K/128, the single-stream throughput drop narrowed from 26.8% to 17.3% for prefill and from 16.3% to 15.3% for decode.
-- **Higher concurrent throughput** · Three-stream 4K/128 aggregate prefill 4,032 → 5,922 tok/s (+46.9%).
-
-<details>
-<summary>View benchmark results</summary>
-
-| Hardware | Weights | Context | Benchmark concurrency | 4K/128 Throughput | 32K/512 Throughput |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 2 x 2080Ti 22G | NVFP4 | **1 x 1M** | 1 | Pending | Pending |
-| 2 x T10 16G | INT4 | **1 x 420K** | 1 | 4985 / 360 | 4019 / 324 |
-| 4 x T10 16G | NVFP4 | **1 x 1M** | 1 | 6352 / 365 | 5447 / 326 |
-| 4 x T10 16G | NVFP4 | **2 x 524K** | 2 | 5417 / 645 | 4657 / 569 |
-| 4 x T10 16G | NVFP4 | **4 x 262K** | 4 | 4548 / 784 | 3977 / 645 |
-| 4 x T10 16G | FP8 | **1 x 850K** | 1 | 6739 / 359 | 5727 / 320 |
-| 4 x T10 16G | FP8 | **2 x 360K** | 2 | 6079 / 578 | 5810 / 538 |
-| 4 x T10 16G | FP8 | **3 x 200K** | 3 | 5921 / 723 | 5817 / 691 |
-
-T10 results use the v0.3.5 candidate runtime. See the four-card profile guide for startup KV capacity, chunk sizes and configuration details. [4 x T10 profiles](profiles/4xT10/qwen4-35b-a3b/README.md)
-
-</details>
-
-### Qwen3.8-27B
-
-<details>
-<summary>View benchmark results</summary>
-
-| Hardware | Weights | Context | Benchmark concurrency | 4K/128 Throughput | 32K/512 Throughput |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 2 x 2080Ti 22G | NVFP4 | **1 x 262K** | 1 | 1370 / 220 | 1264 / 209 |
-| 4 x T10 16G | NVFP4 | **4 x 220K** | 1 | 1517 / 304 | 1424 / 275 |
-| 4 x T10 16G | NVFP4 | **4 x 220K** | 4 | 1585 / 797 | 1540 / 711 |
-| 4 x T10 16G | FP8 | **1 x 262K** | 1 | 1583 / 211 | 1466 / 210 |
-| 4 x T10 16G | FP8 | **1 x 240K** | 1 | 1584 / 209 | 1443 / 218 |
-| 4 x T10 16G | FP8 | **2 x 220K** | 1 | 1340 / 210 | 1427 / 208 |
-| 4 x T10 16G | FP8 | **2 x 220K** | 2 | 1670 / 385 | 1487 / 355 |
-
-</details>
-
-### Qwen3.8-Flash-Next
-
-<details>
-<summary>View benchmark results</summary>
-
-| Hardware | Weights | Context | Benchmark concurrency | 4K/128 Throughput | 32K/512 Throughput |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 8 x T10 16G | NVFP4 | **3 x 240K** | 1 | 3080 / 257 | 2292 / 233 |
-| 8 x T10 16G | NVFP4 | **3 x 240K** | 3 | 2848 / 498 | 2245 / 445 |
-
-[Profile and benchmark settings](profiles/8xT10/qwen38-flash-next/README.md)
-
-</details>
-
-### Inkling 2 Mini
-
-<details>
-<summary>View benchmark results</summary>
-
-| Hardware | Weights | Context | Benchmark concurrency | 4K/128 Throughput | 32K/512 Throughput |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 2 x 2080Ti 22G | NVFP4 + MXFP8 | **1 x 870K** | 1 | 2793 / 275 | 2580 / 207 |
-| 2 x 2080Ti 22G | NVFP4 + MXFP8 | **4 x 140K** | 4 | 2736 / 594 | 2427 / 369 |
-| 2 x T10 16G | NVFP4 + MXFP8 | **1 x 262K** | 1 | 2465 / 237 | 2418 / 174 |
-| 2 x T10 16G | NVFP4 + MXFP8 | **2 x 176K** | 2 | 2370 / 384 | 2108 / 238 |
-| 4 x T10 16G | NVFP4 + MXFP8 | **1 x 1M** | 1 | 3729 / 290 | 3480 / 232 |
-| 4 x T10 16G | NVFP4 + MXFP8 | **2 x 512K** | 2 | 3398 / 444 | 3353 / 338 |
-| 4 x T10 16G | NVFP4 + MXFP8 | **4 x 250K** | 4 | 2966 / 653 | 2992 / 427 |
-
-</details>
-
-### Benchmark notes
-
-Throughput is reported as prefill / decode in tok/s. Concurrent decode counts total throughput over the shared decode window.
-For the Qwen4 T10 tests, each request uses 4K/128 or 32K/512. Prefill divides the total input tokens by the time from the first request dispatch until all requests have received their first token. The dual-2080 Ti Qwen4 profiles are pending a v0.3.5 retest. [Dual-2080 Ti profiles](profiles/2x2080Ti/qwen4-35b-a3b/README.md)
-Qwen and Inkling use DFlash2 (`n=7`). The project's DFlash2 and DSpark benchmarks use high-acceptance synthetic continuation inputs.
-Actual decode throughput depends on draft acceptance for the task.
-
-## Experimental Features
-
-### GGUF
-
-These profiles test how much context and throughput fit on SM75 GPUs when serving Qwen3.8 Flash Next and DeepSeek V4.1 Flash 1017 Coder with low-bit GGUF weights in vLLM. [Qwen3.8 Flash Next guide](profiles/experimental/qwen38-flash-next-gguf/README.md) · [DeepSeek V4.1 Flash 1017 Coder guide](profiles/experimental/deepseek-v41-flash-1017/README.md)
-
-### Looped Qwen4-35B-A3B
-
-Loop mode runs the same Qwen4 weights for three passes. The experiment measures whether this improves output quality and what it costs in throughput and KV memory. [Loop profiles and results](profiles/experimental/qwen4-35b-a3b-loop/README.md)
-
-### Qwen4-35B-A3B DCP1
-
-These four-T10 profiles disable decode context sharding to measure how much removing DCP communication affects decode speed and how much context capacity it costs compared with DCP2. [DCP1 profiles and results](profiles/experimental/qwen4-35b-a3b-dcp1/README.md)
-
-## 🚀 Build And Launch
-
-Clone the repository.
-
-```bash
-git clone https://github.com/weicj/vLLM-2080Ti-Definitive.git
-cd vLLM-2080Ti-Definitive
-```
-
-### Pull the prebuilt GHCR image
-
-Run these commands from the repository directory in the same terminal you
-use for the Launcher. The image tag comes from the checkout's `VERSION` file.
-
-```bash
-export VLLM_DOCKER_IMAGE="ghcr.io/weicj/vllm-2080ti-definitive:v$(cat VERSION)"
-docker pull "$VLLM_DOCKER_IMAGE"
-```
-
-### Build the image locally
-
-```bash
-./build.sh
-```
-
-To fetch the same digest-pinned base through a Docker Hub mirror, set
-`VLLM_DOCKER_MIRROR`. GitHub and Python package downloads use their own sources.
-
-```bash
-VLLM_DOCKER_MIRROR=docker.m.daocloud.io ./build.sh
-```
-
-Building locally requires Docker with BuildKit and the Buildx plugin.
-The build uses the Torch and CUDA stack from the pinned [upstream image](PROJECT_RELEASE.env),
-applies the SM75 patches, compiles FlashQLA, and includes support for
-Qwen4 35B-A3B, Inkling 2 Mini, Qwen Flash Next, and DeepSeek V4.1 Coder.
-
-### Update and launch
-
-Running either image requires NVIDIA Container Toolkit and a host driver
-compatible with CUDA 13.0. The image supplies Python, PyTorch, and the CUDA
-user-space dependencies.
-
-Run `./update.sh` to update. Git checkouts fast-forward their tracking branch.
-Archive installs look for a stable 0.3.x release. The updater preserves local
-caches, virtual environments, logs, and `profiles/local`, and offers to run
-`build.sh`. If you use GHCR, skip the local build and run the pull commands
-above again after updating.
-
-Start and manage the service.
-
-```bash
-./launcher.sh
-```
-
-The interactive launcher selects target and DFlash draft checkpoints, applies a
-profile, configures GPU and TP/PP topology, chooses the launch mode and network
-settings, starts the service with health and smoke checks, and stops a running
-service.
-
-Choose **Profile → Edit current runtime parameters → PLE placement** to set
-`auto`, `ram`, or `ssd`. Qwen4 35B-A3B defaults to `auto` and uses pinned
-RAM when the Engram table leaves at least 32 GiB of available system memory.
-It reads the table from SSD on demand when less memory is available. Qwen
-Flash Next defaults to SSD. Use `--ple-placement` for automated launches.
-
-![launcher.sh interactive main menu from 0.2.x](docs/assets/launcher-main-menu.png)
-
-For automated deployment, pass the configuration non-interactively:
-
-```bash
-MODEL_DIR=/path/to/Qwen3.8-27B-INT4 \
-PROFILE=2xT10/qwen38-27b/w4a16/mtp3-fp8kv-1x262K-text-only.env \
-MODE=fast GPU_DEVICES=0,1 TP_SIZE=2 \
-NON_INTERACTIVE=1 ./launcher.sh
-```
-
-Use `./launcher.sh --print-config` to preview a route. See the
-[non-interactive launch guide](docs/non-interactive-launch.md) for automation.
-
-## 🧭 Profiles
-
-The [Profile Guide](profiles/README.md) explains the layout and route fields.
-
-Models with multiple weight variants use `profiles/<hardware>/<model>/<weight>/`.
-The launcher selects the startup mode and defaults to `MODE=fast`. The launcher or profile can also set the mode explicitly.
-
-Available modes:
-
-- `normal`: stable daily deployment mode.
-- `fast`: higher-performance mode for validated routes; this is the default mode.
-- `aggressive`: highest-performance mode with increased quality risk.
-- `safe`: conservative fallback for troubleshooting and compatibility.
-
-The profile selects only route parameters. The launcher owns GPU selection,
-port, target and draft model paths, chat template, and reasoning defaults.
-
-## 🛠️ Hardware Target
-
-- Two RTX 2080 Ti 22 GB GPUs connected by NVLink
-- Two 16 GiB Tesla T10 GPUs over PCIe (TP=2 profiles)
-- Four 16 GiB Tesla T10 GPUs over PCIe (TP=4 profiles)
-- Eight 16 GiB Tesla T10 GPUs over PCIe (TP=8 profiles)
-- NVIDIA Turing / SM75, with validated tensor parallel sizes 2, 4 and 8
-
-Other Turing cards need independent validation for VRAM capacity, PCIe/NVLink
-topology, model head dimensions, KV-cache dtype, and CUDA Graph behavior.
-
-## ❓ Hardware Q&A
-
-**What GPU interconnect is required?**
-
-NVLink is recommended. PCIe P2P is the baseline requirement, but narrow PCIe
-links without NVLink are not a proven substitute for the validated topology.
-Confirm P2P and benchmark the actual host topology before treating it as a
-deployment route.
-
-**Does the host need a strong CPU or a lot of RAM?**
-
-A high-end CPU is not required, but modern single-core performance and low
-platform latency matter. More RAM mainly helps builds, downloads, and compile
-cache. Very old CPU platforms can lower decode throughput even when the GPUs
-are unchanged.
-
-**Can 11 GB and 22 GB Turing cards be mixed?**
-
-Not for the documented 27B/35B TP=2 routes. Tensor parallelism is effectively
-limited by the smaller rank. Better alternatives are paired high-VRAM TU102
-cards, such as TITAN RTX, Quadro RTX 6000, or Quadro RTX 8000, with NVLink or
-confirmed PCIe P2P and a separate profile validation.
-
-**Which CUDA and PyTorch versions apply?**
-
-The 0.3.x image supplies CUDA 13.0 and PyTorch. The host needs a compatible
-NVIDIA driver, Docker, the NVIDIA Container Toolkit, and Python 3. The
-profile guides record the exact versions used for their benchmarks.
-
-**What other hardware risks matter?**
-
-Cooling, stable power delivery, and enough SSD capacity for weights and compile
-caches. Thermal throttling can look like a software performance regression,
-particularly during long prefill and repeated CUDA Graph/AOT compilation.
-
-## 🔗 Related Project
-
-- [2080Ti-LLM-Toolbox](https://github.com/weicj/2080Ti-LLM-Toolbox): companion
-  toolbox for dual-2080-Ti model routes, benchmark summaries, model notes, and
-  operational guidance. This repository focuses on the patched vLLM runtime.
-
-## 🙏 Credits And Upstream Projects
-
-This repository is a hardware-focused fork of
-vLLM, licensed under Apache-2.0. It provides SM75 runtime patches, launch
-profiles, and validation notes. [Upstream vLLM](https://github.com/vllm-project/vllm)
-
-Acceleration components used or integrated by this runtime include:
-
-- [vLLM](https://github.com/vllm-project/vllm): base inference engine and
-  serving stack.
-- [FlashInfer](https://github.com/flashinfer-ai/flashinfer): attention,
-  sampling, and quantized kernel paths used by vLLM.
-- [QwenLM/FlashQLA](https://github.com/QwenLM/FlashQLA): upstream Gated
-  DeltaNet / Qwen hybrid linear-attention implementation.
-- [weicj/FlashQLA-SM70-SM75](https://github.com/weicj/FlashQLA-SM70-SM75):
-  SM70/SM75 adaptation used by the validated Qwen prefill route.
-- TurboQuant, Marlin, CUTLASS, Triton, and related vLLM kernels.
-
-Inkling 2 Mini support backports the upstream model implementation to vLLM v0.34.0
-and uses the SM75 port by lvb-s. [Upstream implementation](https://github.com/vllm-project/vllm/pull/69028) ·
-[Community SM75 port](https://github.com/lvb-s/vllm-inkling-sm75)
-
-Upstream updates are re-evaluated within the SM75-specific scope of this fork.
+Derived from [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`github.com/weicj`) and upstream [vLLM](https://github.com/vllm-project/vllm) under Apache-2.0 and MIT licenses (see [LICENSE](LICENSE) and `licenses/`). Credits to `weicj`, `@cghgoe` (PR #292 / #293), [FlashInfer](https://github.com/flashinfer-ai/flashinfer), [QwenLM/FlashQLA](https://github.com/QwenLM/FlashQLA), and [weicj/FlashQLA-SM70-SM75](https://github.com/weicj/FlashQLA-SM70-SM75).

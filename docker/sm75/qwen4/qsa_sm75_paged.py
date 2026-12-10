@@ -21,12 +21,15 @@ def _load_extension():
 
 
 _FP8_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+_NVFP4_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
 _EMPTY_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
 
 
-def _build_fp8_lut(device: torch.device) -> torch.Tensor:
+def _build_fp8_lut(device: torch.device, nvfp4: bool = False) -> torch.Tensor:
     # Match Triton's E4M3 byte decode, whose scale is folded into the launch.
     codes = torch.arange(256, dtype=torch.int16, device="cpu")
+    if nvfp4:
+        return codes.to(torch.uint8).view(torch.float8_e4m3fn).half().to(device)
     bits = ((codes & 0x80) << 8) | ((codes & 0x78) << 7) | ((codes & 7) << 7)
     return bits.view(torch.float16).to(device)
 
@@ -39,7 +42,8 @@ def warmup_paged_wmma(device: torch.device) -> bool:
     extension = _load_extension()
     if extension is None:
         return False
-    _FP8_LUT_CACHE[device] = _build_fp8_lut(device)
+    _FP8_LUT_CACHE[device] = _build_fp8_lut(device, nvfp4=False)
+    _NVFP4_LUT_CACHE[device] = _build_fp8_lut(device, nvfp4=True)
     _EMPTY_LUT_CACHE[device] = torch.empty(0, dtype=torch.float16, device=device)
     return True
 
@@ -76,13 +80,15 @@ def launch_paged_wmma(
         return False
     capturing = torch.cuda.is_current_stream_capturing()
     if key_cache.dtype == torch.uint8:
-        lut = _FP8_LUT_CACHE.get(query.device)
+        is_nvfp4 = key_cache.shape[-1] == 144
+        cache_dict = _NVFP4_LUT_CACHE if is_nvfp4 else _FP8_LUT_CACHE
+        lut = cache_dict.get(query.device)
         if lut is None:
             if capturing:
                 # Never H2D-copy or allocate inside a CUDA graph capture.
                 return False
-            lut = _build_fp8_lut(query.device)
-            _FP8_LUT_CACHE[query.device] = lut
+            lut = _build_fp8_lut(query.device, nvfp4=is_nvfp4)
+            cache_dict[query.device] = lut
     else:
         lut = _EMPTY_LUT_CACHE.get(query.device)
         if lut is None:

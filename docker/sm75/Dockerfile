@@ -51,6 +51,7 @@ LABEL io.github.weicj.vllm.inkling-source="https://github.com/vllm-project/vllm/
 
 RUN --mount=type=bind,from=inkling-sources,source=/,target=/inkling-sources \
     --mount=type=bind,source=docker/sm75/inkling,target=/inkling-patches \
+    --mount=type=bind,source=docker/sm75/humming-nvfp4-gemm2.patch,target=/humming-nvfp4-gemm2.patch \
     set -eux; \
     site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
     authors=/usr/share/doc/vllm-sm75; \
@@ -64,7 +65,8 @@ RUN --mount=type=bind,from=inkling-sources,source=/,target=/inkling-sources \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /inkling-patches/inkling-v0.34.0.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /inkling-patches/inkling-dflash2.patch; \
     python3 -m pip install --no-deps --no-index --no-cache-dir /inkling-sources/humming_kernels-*.whl; \
-    python3 -m compileall -q "$site/vllm/models/inkling2"
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /humming-nvfp4-gemm2.patch; \
+    python3 -m compileall -q "$site/vllm/models/inkling2" "$site/humming"
 
 FROM scratch AS gguf-sources
 ADD --checksum=sha256:b4279f2919c30a98e523b5527c6c62367e66f23ca59486abacf8523c7f6ddbf0 \
@@ -140,6 +142,7 @@ RUN --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/gdn-fused-fragments.patch; \
     install -m 0644 /qwen4-patches/sm75_fused_fragments.py "$site/vllm/model_executor/layers/"; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-sm75-cublas-paged-wmma.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/nvfp4-kv.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-sm75-decode-wmma.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-prefill-tune.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/ple-mmap-gather.patch; \
@@ -149,7 +152,8 @@ RUN --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
     install -m 0644 /qwen4-patches/qsa_sm75_prefill.py /qwen4-patches/qsa_sm75_wmma.py \
         /qwen4-patches/qsa_direct_dcp_fp32.py /qwen4-patches/ple_mmap_helper.py \
         /qwen4-patches/sm75_ipc_bridge.py "$site/vllm/models/qwen4_exp/nvidia/"; \
-    install -m 0644 /qwen4-patches/qsa_sm75_paged.py /qwen4-patches/qsa_sm75_indexer.py "$site/vllm/models/qwen4_exp/nvidia/ops/"; \
+    install -m 0644 /qwen4-patches/qsa_sm75_paged.py /qwen4-patches/qsa_sm75_indexer.py \
+        /qwen4-patches/qsa_nvfp4.py "$site/vllm/models/qwen4_exp/nvidia/ops/"; \
     install -m 0644 /qwen4-patches/dflash2_pruned_vocab.py "$site/vllm/model_executor/models/"; \
     install -m 0644 /qwen4-patches/nf12_linear.py "$site/vllm/model_executor/layers/"; \
     g++ -O3 -fopenmp -shared -fPIC /qwen4-patches/ple_mmap_gather.cpp -o "$site/vllm/models/qwen4_exp/nvidia/ple_mmap_gather.so"; \

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Portable Docker lifecycle launcher for Qwen4-35B-A3B on SM75 GPUs
-# (2x RTX 2080 Ti 22GB, 2x TITAN RTX / RTX 6000 / T40 24GB, 2x/4x T10 16GB)
+# Portable Docker lifecycle launcher for Qwen4-35B-A3B on 2x RTX 2080 Ti 22GB (TP2)
 # with optional DFlash2 speculative decoding and PLE PageCache warming.
 set -euo pipefail
 
@@ -189,7 +188,6 @@ start_srv() {
     --max-num-batched-tokens "$MAX_BATCHED_TOKENS"
     --trust-remote-code
     --kv-cache-dtype "$KV_CACHE_DTYPE"
-    --moe-backend "$MOE_BACKEND"
     --kernel-config.enable_jit_warmup=false
     --no-enable-extensible-kv-cache
     --reasoning-parser qwen4
@@ -199,6 +197,10 @@ start_srv() {
     --additional-config "$ADDITIONAL_CONFIG"
     --compilation-config "$CUDAGRAPH_CONFIG"
   )
+
+  if [[ -n "$MOE_BACKEND" && "$MOE_BACKEND" != "auto" ]]; then
+    VLLM_ARGS+=(--moe-backend "$MOE_BACKEND")
+  fi
 
   if [[ -n "$QUANTIZATION" && "$QUANTIZATION" != "none" ]]; then
     VLLM_ARGS+=(--quantization "$QUANTIZATION")

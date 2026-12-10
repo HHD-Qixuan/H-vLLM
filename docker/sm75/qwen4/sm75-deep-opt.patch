@@ -2721,7 +2721,7 @@
      return main_q_out, main_gate_out
 --- a/vllm/models/qwen4_exp/nvidia/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa.py
-@@ -686,15 +686,22 @@
+@@ -700,16 +700,23 @@
          )
          # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
          # the main K/V cache write (see QSAIndexer.forward); otherwise all of
@@ -2731,8 +2731,9 @@
 +        # FP8 E4M3 KV via exact software IEEE-754 RNE bit math into uint8.
          self.use_fused_qsa_prepare = (
 -            not fp16_sm75
--            and self.use_fused_qk_norm_rope_gate
-+            self.use_fused_qk_norm_rope_gate
+-            and not self.impl.nvfp4
++            not self.impl.nvfp4
+             and self.use_fused_qk_norm_rope_gate
              and self.indexer.use_fused_pre_indexer
              and (
                  self.kv_cache_torch_dtype != torch.uint8

@@ -1,47 +1,59 @@
-# Fast incremental overlay for Qwen4-35B-A3B SM75 TP2 optimizations.
-# Builds in ~1 min directly on top of the published upstream GHCR image
-# (supports both v0.3.5-post2 and v0.3.5-post1 base images).
+# Fast incremental overlay for Qwen4-35B-A3B SM75 TP2 optimizations on 2x RTX 2080 Ti.
+# Builds in ~1.5 min directly on top of the published upstream GHCR image
+# (supports v0.3.5-post4 natively and auto-upgrades v0.3.5-post1/post2/post3).
 #
 # Usage from repository root:
 #   docker build --platform linux/amd64 \
 #     -f docker/sm75/Dockerfile.qwen4-tp2-overlay \
-#     -t vllm-2080ti-qwen4-tp2-opt:v0.3.5-post2 .
+#     -t vllm-2080ti-qwen4-tp2-opt:v0.3.5-post4 .
 
-ARG BASE_IMAGE=ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post2
+ARG BASE_IMAGE=ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post4
 FROM ${BASE_IMAGE}
 USER root
 
-ARG BASE_IMAGE=ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post2
+ARG BASE_IMAGE=ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post4
 ARG MAX_JOBS=4
 
-LABEL org.opencontainers.image.title="vLLM 2080 Ti Definitive Edition (Qwen4 TP2 Optimization Overlay)" \
+LABEL org.opencontainers.image.title="vLLM 2080 Ti Definitive Edition (Qwen4 2x2080Ti TP2 Lossless Overlay)" \
       org.opencontainers.image.source="https://github.com/HHD-Qixuan/vLLM-2080Ti-Definitive" \
       org.opencontainers.image.base.name="${BASE_IMAGE}" \
       org.opencontainers.image.licenses="Apache-2.0 AND MIT"
 
 RUN --mount=type=bind,source=docker/sm75/patches,target=/sm75-patches \
+    --mount=type=bind,source=docker/sm75/humming-nvfp4-gemm2.patch,target=/humming-nvfp4-gemm2.patch \
     --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
     set -eux; \
     site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
     qwen4="$site/vllm/models/qwen4_exp/nvidia"; \
     ops="$qwen4/ops"; \
-    # Compatibility: apply v0.3.5-post2 upstream deltas automatically if building on v0.3.5-post1. \
-    if patch --directory="$site" --strip=1 --batch --forward --dry-run --fuzz=0 < /sm75-patches/0012-modelopt-fp8-orig-dtype.patch >/dev/null 2>&1; then \
-        patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /sm75-patches/0012-modelopt-fp8-orig-dtype.patch; \
-    fi; \
-    if patch --directory="$site" --strip=1 --batch --forward --dry-run --fuzz=0 < /sm75-patches/0013-triton-swa-3d-split-active-window.patch >/dev/null 2>&1; then \
-        patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /sm75-patches/0013-triton-swa-3d-split-active-window.patch; \
-    fi; \
+    rebuild_paged=0; \
+    # Compatibility: auto-apply upstream v0.3.5-post2/post3/post4 deltas if building on an older base image. \
+    for p in \
+        /sm75-patches/0012-modelopt-fp8-orig-dtype.patch \
+        /sm75-patches/0013-triton-swa-3d-split-active-window.patch \
+        /sm75-patches/0014-sm75-qwen-humming-priority.patch \
+        /sm75-patches/0015-sm75-humming-nvfp4-gemm2.patch \
+        /humming-nvfp4-gemm2.patch; do \
+        if patch --directory="$site" --strip=1 --batch --forward --dry-run --fuzz=0 < "$p" >/dev/null 2>&1; then \
+            patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < "$p"; \
+        fi; \
+    done; \
     if patch --directory="$site" --strip=1 --batch --forward --dry-run --fuzz=0 < /qwen4-patches/gdn-fused-fragments.patch >/dev/null 2>&1; then \
         patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/gdn-fused-fragments.patch; \
-        install -m 0644 /qwen4-patches/sm75_fused_fragments.py "$site/vllm/model_executor/layers/"; \
+    fi; \
+    install -m 0644 /qwen4-patches/sm75_fused_fragments.py "$site/vllm/model_executor/layers/"; \
+    if patch --directory="$site" --strip=1 --batch --forward --dry-run --fuzz=0 < /qwen4-patches/nvfp4-kv.patch >/dev/null 2>&1; then \
+        patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/nvfp4-kv.patch; \
+        install -m 0644 /qwen4-patches/qsa_sm75_prefill.py "$qwen4/"; \
+        install -m 0644 /qwen4-patches/qsa_nvfp4.py "$ops/"; \
+        rebuild_paged=1; \
     fi; \
     # 1. Upstream PR #292 (cghgoe, rev 933d945a): WMMA QSA decode indexer & CUDA-graph WMMA paged QSA decode. \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-sm75-decode-wmma.patch; \
     install -m 0644 /qwen4-patches/qsa_sm75_paged.py /qwen4-patches/qsa_sm75_indexer.py "$ops/"; \
     # 2. QSA prefill indexer MIN_SEQ & short-prefill toggle. \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-prefill-tune.patch; \
-    # 3. Portable zero-syscall shared read-only mmap + 18MB hot-row cache + OpenMP PLE gather. \
+    # 3. Portable zero-syscall shared read-only mmap + hot-row cache + OpenMP PLE gather. \
     g++ -O3 -fopenmp -shared -fPIC /qwen4-patches/ple_mmap_gather.cpp -o "$qwen4/ple_mmap_gather.so"; \
     install -m 0644 /qwen4-patches/ple_mmap_helper.py "$qwen4/ple_mmap_helper.py"; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/ple-mmap-gather.patch; \
@@ -50,27 +62,20 @@ RUN --mount=type=bind,source=docker/sm75/patches,target=/sm75-patches \
     # 5. Opt-in DFlash2 balanced-TP pruned draft lm_head (default off; lossless to target verification). \
     install -m 0644 /qwen4-patches/dflash2_pruned_vocab.py "$site/vllm/model_executor/models/dflash2_pruned_vocab.py"; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/dflash2-pruned-vocab.patch; \
-    # 6. Phase 1 + Phase 2 strictly lossless SM75 deep optimizations: \
-    #    - Phase 1: Fused ngram context, SM75 FP16 HC v3, deterministic 1-kernel MoE topk+align & router GEMM, \
-    #      GDN qkvz+ba merge + strided gated RMSNorm, fused shared_expert_gate, 0-ULP FP16-NF12 compression. \
-    #    - Phase 2: GDN strided zero-copy, zero-sync GPU-triggered async PLE worker (+multi-miss prefetch), \
-    #      greedy rejection fast path, TP2 NVLink IPC fused AllReduce+HC+Norm / AllGather / topk1 / DFlash2 scale-sync, \
-    #      native SM75 warp-specialized Tensor-Core NVFP4 MoE, NF12 1-kernel Router+TopK & 2-kernel in-place Shared Expert, \
-    #      coalesced 128B uint4 NF12 prefill decoder, and SM75 FP16 fused qsa_prepare with exact software FP8 E4M3 KV write. \
+    # 6. Phase 1 + Phase 2 strictly lossless SM75 deep optimizations (no --use_fast_math). \
     install -m 0644 /qwen4-patches/nf12_linear.py "$site/vllm/model_executor/layers/nf12_linear.py"; \
     install -m 0644 /qwen4-patches/sm75_ipc_bridge.py "$qwen4/sm75_ipc_bridge.py"; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/sm75-deep-opt.patch; \
-    TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS="$MAX_JOBS" python3 /qwen4-patches/build-sm75.py "$site" \
-        qwen4_sm75_qsa_indexer \
-        sm75_hc_v3_ext \
-        sm75_moe_ops_ext \
-        sm75_router_gemm_ext \
-        nf12_sm75_ext \
-        sm75_async_ple_ext \
-        sm75_ipc_ops_ext \
-        sm75_nvfp4_moe_ext; \
+    exts="qwen4_sm75_qsa_indexer sm75_hc_v3_ext sm75_moe_ops_ext sm75_router_gemm_ext nf12_sm75_ext sm75_async_ple_ext sm75_ipc_ops_ext sm75_nvfp4_moe_ext"; \
+    if [ "$rebuild_paged" = "1" ]; then exts="qwen4_sm75_qsa_paged $exts"; fi; \
+    TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS="$MAX_JOBS" python3 /qwen4-patches/build-sm75.py "$site" $exts; \
     python3 -m compileall -q \
         "$qwen4" \
+        "$site/humming" \
+        "$site/vllm/envs.py" \
+        "$site/vllm/model_executor/layers/quantization/utils/humming/priority.py" \
+        "$site/vllm/model_executor/layers/fused_moe/moe_fused_mul_sum.py" \
+        "$site/vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py" \
         "$site/vllm/model_executor/layers/sm75_fused_fragments.py" \
         "$site/vllm/model_executor/layers/nf12_linear.py" \
         "$site/vllm/model_executor/layers/linear.py" \
@@ -92,11 +97,13 @@ RUN --mount=type=bind,source=docker/sm75/patches,target=/sm75-patches \
         "$site/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py" \
         "$site/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py"; \
     python3 -c '\
-import importlib.util, pathlib, vllm; \
+import importlib.util, pathlib, vllm, vllm.envs as e; \
+assert hasattr(e, "VLLM_SM75_PREFER_HUMMING"); \
 site = pathlib.Path(vllm.__file__).resolve().parent.parent; \
 from vllm.model_executor.layers import sm75_fused_fragments, nf12_linear; \
-from vllm.models.qwen4_exp.nvidia import sm75_ipc_bridge; \
-from vllm.models.qwen4_exp.nvidia.ops import qsa_sm75_indexer, qsa_prepare; \
+from vllm.model_executor.layers.sm75_fused_fragments import _gate_supported, sm75_fused_gate_gemv_mul; \
+from vllm.models.qwen4_exp.nvidia import sm75_ipc_bridge, model as _qwen4_model; \
+from vllm.models.qwen4_exp.nvidia.ops import qsa_sm75_indexer, qsa_sm75_paged, qsa_nvfp4, qsa_prepare; \
 from vllm.models.qwen4_exp.nvidia.ple_mmap_helper import ple_mmap_enabled; \
 assert ple_mmap_enabled(); \
 import vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating; \
@@ -114,4 +121,4 @@ exts = [ \
     ("sm75_nvfp4_moe_ext", "vllm/model_executor/layers/fused_moe/experts/sm75_nvfp4_moe_ext.so"), \
 ]; \
 [spec.loader.exec_module(importlib.util.module_from_spec(spec)) for name, rel in exts for spec in [importlib.util.spec_from_file_location(name, str(site / rel))] if (site / rel).is_file() or (_ for _ in ()).throw(AssertionError(rel))]; \
-print("Qwen4 SM75 TP2 Phase 2 overlay verification OK")'
+print("Qwen4 SM75 TP2 v0.3.5-post4 Phase 2 overlay verification OK")'

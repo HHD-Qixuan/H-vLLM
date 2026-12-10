@@ -1,4 +1,4 @@
-# Qwen4 35B-A3B · 2x2080Ti
+# Qwen4 35B-A3B · 2x2080Ti 22GB
 
 Language: English | [简体中文](README.zh-CN.md)
 
@@ -13,6 +13,4 @@ Language: English | [简体中文](README.zh-CN.md)
 | [dflash2-fp8kv-3x300K-text-image.env](nvfp4/dflash2-fp8kv-3x300K-text-image.env) | 3 x 300K | FP8 | DFlash2/7 | text+image |
 | [dflash2-fp8kv-4x262K-text-image.env](nvfp4/dflash2-fp8kv-4x262K-text-image.env) | 4 x 262K | FP8 | DFlash2/7 | text+image |
 
-These four profiles target two 22 GiB RTX 2080 Ti GPUs with NVLink and TP2. The profiles use 4,096-token prefill chunks. Capacity and throughput on v0.3.5 are pending. Thanks to Discord user `t_h_e_c_h_e_f` and Bilibili user **小田切十三** for their earlier community tests. [Community benchmark](https://www.bilibili.com/opus/1278196741390204982)
-
-For this fork's `2x RTX 2080 Ti 22GB` NVFP4 + DFlash2 TP2 optimization overlay, portable launcher (`tools/serve_qwen4_2x2080ti.sh`), PLE PageCache warmer (`tools/warm_ple_pagecache.py`), and full acceptance benchmarks (up to 128K needle, Chinese, vision, tool calling, and `B=4`), see [docs/qwen4-2x2080ti-tp2-optimization.md](../../../docs/qwen4-2x2080ti-tp2-optimization.md).
+These four profiles target two 22 GiB RTX 2080 Ti GPUs with NVLink and TP2. For this fork's `v0.3.5-post4` lossless optimization overlay, portable launcher (`tools/serve_qwen4_2x2080ti.sh`), side-by-side benchmarks vs upstream `v0.3.5-post4`, and KL audit, see [qwen4-2x2080ti-tp2-optimization.md](../../../docs/qwen4-2x2080ti-tp2-optimization.md).
