@@ -30,11 +30,14 @@ logger = init_logger(__name__)
 _NF12_EXT = None
 _NF12_TRIED = False
 _NF12_WS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-_NF12_SCRATCH: dict[int, torch.Tensor] = {}
+_NF12_P2_BUFS: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_NF12_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
 _NF12_STATS: dict[int, list[int]] = {}  # [count, raw_bytes, comp_bytes]
 
-# 16M FP16 elements = 32 MiB shared prefill decode scratch (covers 6176x2048 in 1 shot)
+# Per-stream reusable prefill decode scratch (grows up to 16M elems = 32 MiB on main stream,
+# stays 4M elems = 8 MiB on aux_stream where only shared_experts 1024x2048 runs).
 _PREFILL_SCRATCH_ELEMS = 16 * 1024 * 1024
+_AUX_PREFILL_SCRATCH_ELEMS = 4 * 1024 * 1024
 
 
 def get_nf12_mode() -> str:
@@ -86,14 +89,134 @@ def _ensure_ws(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     return bufs
 
 
-def _ensure_scratch(device: torch.device) -> torch.Tensor:
+def _ensure_p2_buffers(
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Ensure tiny P2-3C scratch buffers (logits [8,256] fp16, layer_done [1] i32, gate_scale [32] fp32)."""
+    _ensure_ws(device)
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    buf = _NF12_SCRATCH.get(idx)
-    if buf is None:
+    bufs = _NF12_P2_BUFS.get(idx)
+    if bufs is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("NF12 P2 buffers must be allocated before CUDA graph capture")
+        logits_buf = torch.empty((8, 256), dtype=torch.float16, device=device)
+        layer_done = torch.zeros((1,), dtype=torch.int32, device=device)
+        gate_scale = torch.empty((32,), dtype=torch.float32, device=device)
+        bufs = (logits_buf, layer_done, gate_scale)
+        _NF12_P2_BUFS[idx] = bufs
+    return bufs
+
+
+def nf12_router_topk_softmax_256_k8(
+    x: torch.Tensor,
+    nf12_w: NF12Weight,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    renormalize: bool = True,
+    pad_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ext = get_nf12_ext()
+    assert ext is not None
+    M = int(x.shape[0])
+    ws, td = _ensure_ws(x.device)
+    logits_buf, layer_done, _ = _ensure_p2_buffers(x.device)
+    rsk = 0 if M == 1 else 4
+    ext.nf12_router_topk_softmax_256_k8(
+        x,
+        nf12_w.packed,
+        nf12_w.escapes,
+        nf12_w.exp_base,
+        nf12_w.K,
+        topk_weights,
+        topk_ids,
+        renormalize,
+        pad_mask,
+        ws,
+        td,
+        logits_buf,
+        layer_done,
+        rsk,
+    )
+    return topk_weights, topk_ids
+
+
+def nf12_gate_up_silu(
+    x: torch.Tensor,
+    nf12_w: NF12Weight,
+    gate_w: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ext = get_nf12_ext()
+    assert ext is not None
+    M = int(x.shape[0])
+    N_half = nf12_w.N // 2
+    out = torch.empty((M, N_half), dtype=x.dtype, device=x.device)
+    gate_scale = None
+    if gate_w is not None:
+        _, _, gs_buf = _ensure_p2_buffers(x.device)
+        gate_scale = gs_buf[:M]
+    if M == 1:
+        sk = 0
+        ws, td = None, None
+    elif N_half <= 512 and nf12_w.K >= 1024:
+        sk = 4
+        ws, td = _ensure_ws(x.device)
+    else:
+        sk = 1
+        ws, td = None, None
+    ext.nf12_gate_up_silu(
+        x,
+        nf12_w.packed,
+        nf12_w.escapes,
+        nf12_w.exp_base,
+        N_half,
+        nf12_w.K,
+        gate_w,
+        gate_scale,
+        out,
+        sk,
+        ws,
+        td,
+    )
+    return out, gate_scale
+
+
+def nf12_down_scaled_add(
+    inter: torch.Tensor,
+    nf12_w: NF12Weight,
+    gate_scale: torch.Tensor | None,
+    inout: torch.Tensor,
+    accumulate: bool = True,
+) -> torch.Tensor:
+    ext = get_nf12_ext()
+    assert ext is not None
+    # force_mma=True beats SIMT even at M=1 (0.398ms vs 0.416ms on 40L L2-cold bench)
+    ext.nf12_down_scaled_add(
+        inter,
+        nf12_w.packed,
+        nf12_w.escapes,
+        nf12_w.exp_base,
+        nf12_w.N,
+        nf12_w.K,
+        gate_scale,
+        accumulate,
+        inout,
+        True,
+    )
+    return inout
+
+
+def _ensure_scratch(device: torch.device, min_elems: int = _AUX_PREFILL_SCRATCH_ELEMS) -> torch.Tensor:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (idx, stream_id)
+    need = min(_PREFILL_SCRATCH_ELEMS, max(_AUX_PREFILL_SCRATCH_ELEMS, int(min_elems)))
+    buf = _NF12_SCRATCH.get(key)
+    if buf is None or buf.numel() < need:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("NF12 prefill scratch must be allocated before CUDA graph capture")
-        buf = torch.empty((_PREFILL_SCRATCH_ELEMS,), dtype=torch.float16, device=device)
-        _NF12_SCRATCH[idx] = buf
+        alloc_elems = _PREFILL_SCRATCH_ELEMS if need > _AUX_PREFILL_SCRATCH_ELEMS else _AUX_PREFILL_SCRATCH_ELEMS
+        buf = torch.empty((alloc_elems,), dtype=torch.float16, device=device)
+        _NF12_SCRATCH[key] = buf
     return buf
 
 
@@ -193,7 +316,7 @@ def nf12_decode_to_scratch(nf12_w: NF12Weight) -> torch.Tensor:
     assert ext is not None
     N, K = nf12_w.N, nf12_w.K
     assert N * K <= _PREFILL_SCRATCH_ELEMS, f"Weight {(N, K)} exceeds prefill scratch"
-    scratch = _ensure_scratch(nf12_w.packed.device)
+    scratch = _ensure_scratch(nf12_w.packed.device, N * K)
     w_view = scratch[: N * K].view(N, K)
     ext.decode_fp16_into(nf12_w.packed, nf12_w.escapes, nf12_w.exp_base, 0, N, K, w_view)
     return w_view
@@ -259,14 +382,15 @@ def nf12_linear(
         )
         return y if len(orig_shape) == 2 else y.reshape(*orig_shape[:-1], N)
 
-    # M > 32 (prefill): decode into shared zero-alloc FP16 scratch + cuBLAS GEMM
-    scratch = _ensure_scratch(nf12_w.packed.device)
-    if N * K <= _PREFILL_SCRATCH_ELEMS:
+    # M > 32 (prefill): decode into per-stream zero-alloc FP16 scratch + cuBLAS GEMM
+    scratch = _ensure_scratch(nf12_w.packed.device, N * K)
+    scratch_elems = scratch.numel()
+    if N * K <= scratch_elems:
         w_dec = scratch[: N * K].view(N, K)
         ext.decode_fp16_into(nf12_w.packed, nf12_w.escapes, nf12_w.exp_base, 0, N, K, w_dec)
         y = F.linear(x_2d, w_dec, bias)
     else:
-        chunk_n = max(16, ((_PREFILL_SCRATCH_ELEMS // K) // 16) * 16)
+        chunk_n = max(16, ((scratch_elems // K) // 16) * 16)
         y = torch.empty((M, N), dtype=x.dtype, device=x.device)
         for r0 in range(0, N, chunk_n):
             cur_n = min(chunk_n, N - r0)

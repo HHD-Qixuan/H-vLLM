@@ -3,53 +3,51 @@
 
 [English](README.en.md) | [详细技术方案、全量消融与回退记录](docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md)
 
-基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`v0.3.5-post2`）和上游 [vLLM](https://github.com/vllm-project/vllm)（`v0.34.0`），合入 `@cghgoe` 的 [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292)（`933d945a`），面向双 RTX 2080 Ti 22G（TP2）上的 `Qwen4-35B-A3B-NVFP4` 完成多路线严格无损优化（含 4 组原生 SM75 CUDA 核与 0-ULP `FP16-NF12` 无损权重压缩）。原项目所有许可证、署名和文档完整保留在下方。
+基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`v0.3.5-post2`）和上游 [vLLM](https://github.com/vllm-project/vllm)（`v0.34.0`），合入 `@cghgoe` 的 [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292)（`933d945a`），面向双 RTX 2080 Ti 22G（TP2）上的 `Qwen4-35B-A3B-NVFP4` 完成两阶段多路线严格无损优化（含 7 组原生 SM75 CUDA 扩展与 0-ULP `FP16-NF12` 无损权重压缩，全部新增 CUDA 核均禁用 `--use_fast_math`）。原项目所有许可证、署名和文档完整保留在下方。
 
 ## 实测速度（双 RTX 2080 Ti 22G，250W，NVLink，FP8 KV）
 
-默认配置开启 0-ULP `FP16-NF12`（`all_dense + HC=1`）；纯解码对比基线为已合入 PR #292 与 5 项初版优化的 `v0.3.5-post2` 镜像，所有改动均通过 0-ULP / FP64 校验、双模式 16 组贪心一致性校验、64K 大海捞针、思考解析与工具调用验收。
+默认配置开启 0-ULP `FP16-NF12`（`all_dense + HC=1`）与 Phase 2 全套无损算子；对比基线 `ckpt00_base` 为已合入 PR #292 与初版 5 项优化的 `v0.3.5-post2` 镜像。全部改动均通过算子级 0-ULP / FP64 校验、多参考 KL 与贪心 token 一致性校验、66.7K（>64K）大海捞针、思考解析与工具调用验收。
 
 ### 1. 开启 DFlash2 投机解码（`K=7`，`147k` 裁剪草稿头）
 
-| 测试场景 | 预填充速度（Prefill） | 生成速度（Decode） | 单步耗时 / 平均接收 | 相对前版基线（Decode） |
+| 测试场景 | 预填充速度（Prefill） | 生成速度（Decode） | 单步耗时 / 平均接收 | 相对 `ckpt00_base`（Decode） |
 | --- | ---: | ---: | ---: | ---: |
-| 合成 4K 输入 / 128 输出 | `6230 tok/s` | `540.7 tok/s` | `14.68 ms` / `AL=8.00` | `465.5 -> 540.7`（`+16.2%`） |
-| 合成 32K 输入 / 512 输出 | `5912 tok/s` | `548.7 tok/s` | `14.55 ms` / `AL=8.00` | `471.8 -> 548.7`（`+16.3%`） |
-| 真实代码 4K 输入 / 512 输出 | `5646 tok/s` | `308.1 tok/s` | `15.36 ms` / `AL=4.73` | `278.3 -> 308.1`（`+10.7%`） |
-| 真实代码 32K 输入 / 512 输出 | `5806 tok/s` | `310.8 tok/s` | `15.22 ms` / `AL=4.75` | `258.1 -> 310.8`（`+20.4%`） |
-| 中文技术 4K 输入 / 512 输出 | `5694 tok/s` | `168.9 tok/s` | `15.05 ms` / `AL=2.54` | 单步 `17.66 -> 15.05 ms`（`-14.8%`） |
-| 4 并发代码（4K / 256） | `5832 tok/s` | `448.8 tok/s` | `40.03 ms` / `AL=4.51` | `431.0 -> 448.8`（单路 `112.2 tok/s`） |
+| 合成 4K 输入 / 128 输出 | `6409.3 tok/s` | `607.7 tok/s` | `13.06 ms` / `AL=8.00` | `465.5 -> 607.7`（`+30.6%`） |
+| 合成 32K 输入 / 512 输出 | `5897.8 tok/s` | `615.9 tok/s` | `12.96 ms` / `AL=7.98` | `471.8 -> 615.9`（`+30.5%`） |
+| 真实代码 4K 输入 / 512 输出 | `5665.8 tok/s` | `345.4 tok/s` | `13.33 ms` / `AL=4.60` | `278.3 -> 345.4`（`+24.1%`，单步 `-25.9%`） |
+| 真实代码 32K 输入 / 512 输出 | `5782.4 tok/s` | `349.2 tok/s` | `13.30 ms` / `AL=4.67` | `258.1 -> 349.2`（`+35.3%`，单步 `-24.8%`） |
+| 中文技术 4K 输入 / 512 输出 | `5702.3 tok/s` | `202.5 tok/s` | `13.07 ms` / `AL=2.65` | 单步 `17.66 -> 13.07 ms`（`-26.0%`） |
+| 4 并发代码（4K / 256） | `5798.8 tok/s` | `460.5 tok/s` | `39.36 ms` / `AL=4.56` | `431.0 -> 460.5`（单路 `115.1 tok/s`） |
 
 ### 2. 关闭草稿，纯主模型解码（`T=1` 无草稿）
 
-| 测试场景 | 前版基线（Decode） | 零 PP 损失档（`NF12=off`） | NF12 全量档（`all_dense+HC=1`） | 相对前版基线提升 |
-| --- | ---: | ---: | ---: | ---: |
-| 短上下文（256 / 512） | `89.15 tok/s`（`11.22 ms`） | `101.99 tok/s`（`9.80 ms`） | `115.50 tok/s`（`8.66 ms`） | `+29.6%` |
-| 合成 4K / 512 | `88.36 tok/s` | `100.65 tok/s` | `113.91 tok/s`（`8.78 ms`） | `+28.9%` |
-| 真实代码 4K / 32K | `88.16 / 87.16 tok/s` | `99.65 / 99.34 tok/s` | `112.27 / 112.11 tok/s` | `+27.3% / +28.6%` |
-| 中文技术 4K / 512 | `87.82 tok/s` | `99.72 tok/s` | `112.42 tok/s`（`8.90 ms`） | `+28.0%` |
-| 4 并发无草稿（4K / 256） | `241.31 tok/s` | `262.33 tok/s` | `282.73 tok/s`（单路 `70.7`） | `+17.2%` |
+| 测试场景 | `ckpt00_base` 基线 | Phase 1 零 PP 损（`NF12=off`） | Phase 1 全量 NF12 | Phase 2 极限无损（当前默认） | 相对 `ckpt00_base` 提升 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 短上下文（256 / 512） | `89.15 tok/s`（`11.22 ms`） | `101.99 tok/s`（`9.80 ms`） | `115.50 tok/s`（`8.66 ms`） | `139.43 tok/s`（`7.17 ms`） | `+56.4%` |
+| 合成 4K / 512 | `88.36 tok/s` | `100.65 tok/s` | `113.91 tok/s`（`8.78 ms`） | `137.17 tok/s`（`7.29 ms`） | `+55.2%` |
+| 真实代码 4K / 32K | `88.16 / 87.16 tok/s` | `99.65 / 99.34 tok/s` | `112.27 / 112.11 tok/s` | `135.95 / 135.02 tok/s` | `+54.2% / +54.9%` |
+| 中文技术 4K / 512 | `87.82 tok/s` | `99.72 tok/s` | `112.42 tok/s`（`8.90 ms`） | `136.02 tok/s`（`7.35 ms`） | `+54.9%` |
+| 4 并发无草稿（4K / 256） | `241.31 tok/s` | `262.33 tok/s` | `282.73 tok/s`（单路 `70.7`） | `314.73 tok/s`（单路 `78.7`） | `+30.4%` |
 
-### 3. NF12 压缩 4 档无损切换（运行时环境变量，无需重编镜像）
+### 3. 显存、Prefill 回升与严格质量校验说明
 
-| 档位环境变量 | `T=1` 纯解码 | `T=8` 32K 满接收 | `T=8` 4K Prefill | `T=8` 4 并发单步 | 适用场景 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `VLLM_SM75_NF12_MODE=all_dense VLLM_SM75_NF12_HC=1`（默认示例） | `115.5 tok/s` | `548.7 tok/s` | `6230 tok/s`（`-5.4%`） | `40.03 ms` | 极致单并发解码、代码与长文交互 |
-| `VLLM_SM75_NF12_MODE=all_dense VLLM_SM75_NF12_HC=0` | `112.2 tok/s` | `537.4 tok/s` | `6557 tok/s`（`-0.5%`） | `40.39 ms` | 解码与 4K 预填充平衡 |
-| `VLLM_SM75_NF12_MODE=lm_head_only` | `104.6 tok/s` | `515.7 tok/s` | `6568 tok/s`（`0.0%`） | `38.89 ms` | 严格零 Prefill 损失，中高频多并发 |
-| `VLLM_SM75_NF12_MODE=off`（代码层默认，不影响其他模型） | `102.0 tok/s` | `503.2 tok/s` | `6589 tok/s`（基线） | `38.37 ms` | 关闭权重压缩，仅启用纯算子与通信优化 |
-
-说明：全量 `NF12` 在 32K Prefill 下基本无损（`5810 -> 5806 tok/s`，`-0.1%`），并释放约 `550 MiB/卡` 权重显存使 `T=8` 可用 KV 池回升至 `5.53 GiB / 706.5K tokens`（`T=1` 为 `6.68 GiB / 1.115M tokens`）；主要代价是 `4K` Prefill 相对 `NF12=off` 低 `5.4%–7.1%`（约多 `36–45 ms`），以及 `B=4 T=8`（`M=32`）单步多 `1.66 ms`。
+- **Prefill 回升与 KV 池**：Phase 2 合并 128B `uint4` 共享内存暂存 NF12 解码与融合 `qsa_prepare` 后，`4K` Prefill 较 Phase 1 全量 NF12 回升并超过基线（`T=1 S4K PP`：`6029.9 -> 6276.0 tok/s`，基线 `6168.2`；`T=8 S4K PP`：`6230.1 -> 6409.3 tok/s`，基线 `6282.6`），同时 `32K` Prefill 保持稳态（`5782–5898 tok/s`）。代价是新增异步 PLE 与每流 NF12 暂存缓冲约占用 `~170–190 MiB/卡` 显存，当前可用 KV 池为 `T=1: 6.51 GiB / 1,088,467 tokens`（262K 并发 `4.15x`），`T=8: 5.34 GiB / 685,730 tokens`（262K 并发 `2.62x`）。
+- **NF12 4 档无损切换**：运行时仍可在 `.env` 的 `EXTRA_ENVS` 中切换 `VLLM_SM75_NF12_MODE=all_dense / lm_head_only / off` 与 `VLLM_SM75_NF12_HC=1 / 0`（代码层默认 `off`，不影响其他模型与 `./launcher.sh`），无需重编镜像。
+- **如实质量与 KL 校验**：
+  - 相对 Phase 1 无压缩基线（`ckpt-pre-compress`）和 Phase 1 NF12（`ckpt-nf12-decode-boost`），当前镜像在 `T=1` 与 `T=8` 模式下 `kl_en / kl_code / kl_zh` 均实现 `48/48`（3 组各 `16/16`）贪心 token 完全一致，`kl_code` 首步 KL 为 `1.4e-6 – 2.2e-6`；同一镜像内 `T=8 DFlash2` 与 `T=1` 纯解码同样 `48/48` 完全一致（`kl_en / kl_zh` 首步 KL 为 `0.0`）。
+  - 相对初始基线 `ckpt00_base`（SM75 FP32 累加 HC v3 合入前），`kl_code`（`16/16`，`step0_kl=1.96e-6`，`mean_kl=6.74e-5`）与 `kl_zh`（`16/16`，`step0_kl=2.02e-3`）完全一致，`kl_en` 在第 7 个 token 处出现近概率平局分叉（`7/16`，`step0_kl=6.90e-3`），源于 HC v3 从 cuBLAS FP16 累加改为更接近 FP64 真值的 FP32 累加（误差降 4–16 倍）。
+  - 功能验收：`66,752 tokens`（>64K）大海捞针 PASS（`11.93 s`，端到端约 `5596 tok/s`）、思考模式（`reasoning-parser qwen4`）PASS、工具调用（`tool-call-parser qwen4`）PASS。
 
 ## 用到的核心技术方法（全部严格无损）
 
-1. **0-ULP 逐比特无损权重压缩 `FP16-NF12`（`nf12_sm75.cu`、`nf12_linear.py`）**：利用 BF16 转 FP16 权重的指数集中性，将 `lm_head`、GDN、QSA、共享专家、DFlash2 与 81 层 HC 稠密权重定长压缩为 12-bit（加极小逃逸表，真实逃逸率 `0.43%–1.82%`，压缩比约 `75.5%–76.8%`），逐比特可逆。解码阶段在寄存器内零分支直连 `M=1` GEMV 与原生 SM75 `mma.sync.m16n8k8` Tensor Core MMA（`2<=M<=32`），零显存写回，实测 `lm_head` 等效带宽达 `711 GB/s`（突破 RTX 2080 Ti 物理 `616 GB/s` 带宽上限）；Prefill（`M>32`）解压至 32 MiB 复用缓冲再走 cuBLAS。
-2. **SM75 原生融合 FP16 HyperConnection v3（`sm75_hc.cu`）**：将 81 层每层 3 次 HC 投影与加权混合融合为单核实现（`M=1` SIMT + `M<=32` L2 一致性 Split-K MMA，全 FP32 累加，误差与 FP64 一致），并将 `NF12-HC` 压缩直融其中，单这项即带来纯解码 `+10.2%` 提速。
-3. **MoE 路由融合与确定性加速（`sm75_moe_ops.cu`、`sm75_router_gemm.cu`、`qwen2_moe.py`）**：`M<=16` 单核 SM75 Router GEMM；补齐 `is_padding` 掩码的确定性单核/双核融合 `topk + moe_align`（修正原生大 M 非确定性与 CUDA Graph 回退问题）；接线启用 `M<=32` 单核融合 `shared_expert_gate`。
-4. **GDN 零显存投影合并与跨步归一化（`qwen_gdn_linear_attn.py`、`tp2-gdn-decode-sm75.patch`）**：将 GDN `in_proj_qkvz` 与 `in_proj_ba` 零额外显存合并为一次 GEMM（兼顾 Prefill）；以单核跨步门控 RMSNorm 消除连续内存拷贝；放开双卡 TP2 GDN 解码调优（`BV=8, WARPS=2, STAGES=1`）。
-5. **DFlash2 通信与词表优化（`dflash2_sm75.py`、`dflash2_pruned_vocab.py`）**：以精确整数指数打包经由 FlashInfer PCIe IPC 替代 DFlash2 步内 8 次 `ncclDevKernel_AllGather_RING`（`KL=0.0`）；提供可选 `147k` 裁剪草稿投影头（仅影响草稿提议，主模型 248k 全词表验证不变）。
-6. **PLE 零系统调用共享 `mmap` + 18MB 热行缓存与上下文融合（`ple_mmap_gather.cpp`、`model_state.py`）**：32G 内存主机无需 `cpu_offload`，用只读共享 `mmap` + 每进程 18MB 无锁热行缓存 + 冷页自适应 `madvise` 替代 `preadv`，合并单核 `_prepare_ngram_context`，配套 `tools/warm_ple_pagecache.py` 10 秒预热页缓存。
-7. **合入 PR #292 与预填充阈值调优**：集成 `@cghgoe` 的 SM75 WMMA QSA 解码与索引核进 CUDA Graph，QSA 预填充索引阈值调至 `8192`。
+1. **原生 SM75 Warp 特化 Tensor Core NVFP4 MoE（`sm75_nvfp4_moe.cu`）**：直接原地读取 Marlin 重排后的 NVFP4 权重与 `S0E5M3` scale，基于 `mma.sync.aligned.m16n8k8` 实现专用小批路由专家核（不增显存、不重排权重），`M=1` 算子级较 Marlin 快 `2.24x`、`M=8` 快 `1.28x`，端到端纯解码提升 `+7.9 tok/s`（`-0.52 ms`），DFlash2 单步降 `0.49 ms`。
+2. **SM75 FP16 融合 `qsa_prepare` 与精确软件 FP8 E4M3FN 写入（`qsa_prepare.py`、`qsa.py`、`qsa_indexer.py`）**：用 exact IEEE-754 RNE 饱和软件转换（覆盖全部 65,536 种 FP16 位型，0/65,536 误差）替代不支持 SM75 的硬件 FP8 指令，将 10 层 QSA 准备阶段 150+ 次零散启动压缩为 10 次单核 Triton 启动（算子提速 `14.16x` @ `T=1`、`7.30x` @ `T=8`）。
+3. **TP2 NVLink IPC 融合通信与 DFlash2 单核 scale 同步（`sm75_ipc_ops.cu`、`sm75_ipc_bridge.py`）**：将 `AllReduce + HC Combine + GroupedGemmaRMSNorm` 融合为单核 NVLink IPC 原地算子（带内 `+0.0 -> -0.0` 哨兵消除额外栅栏）；实现直连 P2P 2D AllGather、单核 TP2 `topk1` 归约与单核 DFlash2 精确整数指数同步（`2.58 us/次`），并在 `_dflash2_grouped_conv_kernel` 内折叠 `1/32` 缩放。
+4. **0-ULP 逐比特无损权重压缩 `FP16-NF12` + 融合路由/共享专家 + 合并解压缩（`nf12_sm75.cu`、`nf12_linear.py`）**：定长 12-bit 超原子加逃逸表（逃逸率 `0.43%–1.82%`，逐比特可逆），在寄存器内零分支直连 `M=1` GEMV 与 `mma.sync.m16n8k8`；Phase 2 新增 NF12 单核 `Router+TopK`（256 专家取 Top-8）、双核原地累加 `Shared Expert`（`nf12_gate_up_silu` + `nf12_down_scaled_add`）、每 CUDA Stream 独立 Prefill 暂存缓冲（消除 `default_stream` 与 `aux_stream` 并发写覆盖竞态）及 4-warp 共享内存合并 128B `uint4` Prefill 解码核（实测 `446.3 GB/s` 读写带宽，0-ULP 一致）。
+5. **零同步 GPU 触发异步 PLE 工作线程与多缺失并发预取（`sm75_async_ple.cu`、`ple_mmap_gather.cpp`）**：以 pinned-memory 环形队列由 GPU 核直接触发后台 PLE 查表并写回显存，消除 CPU 同步气泡；将无锁热行缓存翻倍至 262,144 槽位（`35.6 MB/进程`）并支持多缺失并发预取，适配 32G 内存主机无需 `cpu_offload`。
+6. **GDN 跨步零拷贝与 2 核贪心拒绝采样快路径（`fused_sigmoid_gating.py`、`qwen_gdn_linear_attn.py`、`rejection_sampler.py`）**：通过 `out=` 原地写回与跨步读取消除 GDN 解码中 60 次 `sm75_packed_qkv_split` / `sm75_pack_ba` 拷贝启动（`T=1..32` 逐比特 0-ULP）；DFlash2 贪心验证合并为 2 核快路径，消除多轮零散张量启动。
+7. **Phase 1 保留项与 PR #292**：SM75 原生融合 FP16 HyperConnection v3（`sm75_hc.cu`）、`is_padding` 感知确定性 MoE TopK+Align（`sm75_moe_ops.cu`）、PR #292 WMMA QSA 解码核进 CUDA Graph、TP2 GDN 解码调优（`BV=8, WARPS=2, STAGES=1`）、`147k` 裁剪草稿头与 QSA 预填充 `8192` 阈值。
 
 ## 3 步直接跑和测
 

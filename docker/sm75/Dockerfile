@@ -147,7 +147,8 @@ RUN --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/dflash2-pruned-vocab.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/sm75-deep-opt.patch; \
     install -m 0644 /qwen4-patches/qsa_sm75_prefill.py /qwen4-patches/qsa_sm75_wmma.py \
-        /qwen4-patches/qsa_direct_dcp_fp32.py /qwen4-patches/ple_mmap_helper.py "$site/vllm/models/qwen4_exp/nvidia/"; \
+        /qwen4-patches/qsa_direct_dcp_fp32.py /qwen4-patches/ple_mmap_helper.py \
+        /qwen4-patches/sm75_ipc_bridge.py "$site/vllm/models/qwen4_exp/nvidia/"; \
     install -m 0644 /qwen4-patches/qsa_sm75_paged.py /qwen4-patches/qsa_sm75_indexer.py "$site/vllm/models/qwen4_exp/nvidia/ops/"; \
     install -m 0644 /qwen4-patches/dflash2_pruned_vocab.py "$site/vllm/model_executor/models/"; \
     install -m 0644 /qwen4-patches/nf12_linear.py "$site/vllm/model_executor/layers/"; \
@@ -157,10 +158,13 @@ RUN --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
         "$site/vllm/model_executor/layers/sm75_fused_fragments.py" \
         "$site/vllm/model_executor/layers/nf12_linear.py" \
         "$site/vllm/model_executor/layers/linear.py" \
+        "$site/vllm/model_executor/layers/logits_processor.py" \
         "$site/vllm/model_executor/layers/vocab_parallel_embedding.py" \
         "$site/vllm/model_executor/layers/fused_moe/moe_align_block_size.py" \
+        "$site/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py" \
         "$site/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py" \
         "$site/vllm/model_executor/layers/fused_moe/router/gate_linear.py" \
+        "$site/vllm/model_executor/layers/fused_moe/runner/moe_runner.py" \
         "$site/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py" \
         "$site/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py" \
         "$site/vllm/model_executor/models/qwen2_moe.py" \
@@ -168,7 +172,9 @@ RUN --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
         "$site/vllm/model_executor/models/dflash2_pruned_vocab.py" \
         "$site/vllm/model_executor/models/qwen3_dflash2.py" \
         "$site/vllm/v1/worker/gpu/spec_decode/dflash/utils.py" \
-        "$site/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py"
+        "$site/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py" \
+        "$site/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py" \
+        "$site/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py"
 
 # Fuse the NVFP4 weight and router scales before the SM75 FP16 conversion.
 RUN --mount=type=bind,from=marlin-sources,source=/vllm.tar.gz,target=/vllm.tar.gz \
