@@ -1,8 +1,8 @@
-# hhd_vllm：Qwen4-35B-A3B-NVFP4 双 2080 Ti 22G 严格无损优化技术方案与实测台账
+# H-vLLM：Qwen4-35B-A3B-NVFP4 双 2080 Ti 22G 严格无损优化技术方案与实测台账
 
 [English](qwen4-2x2080ti-tp2-optimization.md) | 简体中文
 
-**hhd_vllm** 首期面向 **双 RTX 2080 Ti 22GB（SM75 / NVLink / TP2）上的 `Qwen4-35B-A3B-NVFP4`（含可选 `DFlash2` 草稿）与后续 Qwen4 系列**，在保持输出质量与精度严格可靠的前提下，通过可复用的数学无损方法把速度推至硬件极限（后续逐步扩展至 30 系等更多显卡与模型）。本仓库基于上游 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（同步至 `v0.3.5-post4`）和官方 [vLLM](https://github.com/vllm-project/vllm)（`v0.34.0`），集成 `@cghgoe` 的 [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292)。全部 11 个原生扩展（10 个 CUDA + 1 个 C++/OpenMP）在 `docker/sm75/qwen4/build-sm75.py` 中统一禁用 `--use_fast_math`，确保严格 IEEE-754 算术与 FP32 累加。
+**H-vLLM** 首期面向 **双 RTX 2080 Ti 22GB（SM75 / NVLink / TP2）上的 `Qwen4-35B-A3B-NVFP4`（含可选 `DFlash2` 草稿）与后续 Qwen4 系列**，在保持输出质量与精度严格可靠的前提下，通过可复用的数学无损方法把速度推至硬件极限（后续逐步扩展至 30 系等更多显卡与模型）。本仓库基于上游 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（同步至 `v0.3.5-post4`）和官方 [vLLM](https://github.com/vllm-project/vllm)（`v0.34.0`），集成 `@cghgoe` 的 [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292)。全部 11 个原生扩展（10 个 CUDA + 1 个 C++/OpenMP）在 `docker/sm75/qwen4/build-sm75.py` 中统一禁用 `--use_fast_math`，确保严格 IEEE-754 算术与 FP32 累加。
 
 ## 1. 测试环境与对照基线
 

@@ -1,8 +1,8 @@
-# hhd_vllm: Dual RTX 2080 Ti 22GB Strictly Lossless Qwen4 Technical Notes
+# H-vLLM: Dual RTX 2080 Ti 22GB Strictly Lossless Qwen4 Technical Notes
 
 English | [简体中文](qwen4-2x2080ti-tp2-optimization.zh-CN.md)
 
-**hhd_vllm** currently validates **`Qwen4-35B-A3B-NVFP4` (with optional `DFlash2` drafting) and the Qwen4 family on `2x RTX 2080 Ti 22GB` (SM75 / NVLink / TP2)**, pushing speed to the physical limit using generalizable, strictly lossless methods without compromising precision or output quality (with planned expansion to RTX 30-series and additional models). Built on upstream [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.5-post4`) and [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating `@cghgoe`'s [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292). All 11 native extensions (10 CUDA + 1 C++/OpenMP) compile via `docker/sm75/qwen4/build-sm75.py` with strictly ZERO `--use_fast_math`, preserving exact IEEE-754 arithmetic and FP32 accumulation.
+**H-vLLM** currently validates **`Qwen4-35B-A3B-NVFP4` (with optional `DFlash2` drafting) and the Qwen4 family on `2x RTX 2080 Ti 22GB` (SM75 / NVLink / TP2)**, pushing speed to the physical limit using generalizable, strictly lossless methods without compromising precision or output quality (with planned expansion to RTX 30-series and additional models). Built on upstream [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.5-post4`) and [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating `@cghgoe`'s [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292). All 11 native extensions (10 CUDA + 1 C++/OpenMP) compile via `docker/sm75/qwen4/build-sm75.py` with strictly ZERO `--use_fast_math`, preserving exact IEEE-754 arithmetic and FP32 accumulation.
 
 ## 1. Hardware & Comparison Baseline
 

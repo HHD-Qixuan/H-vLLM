@@ -1,10 +1,10 @@
 # Changelog
 
-This changelog tracks releases of hhd_vllm separately from upstream vLLM and `weicj/vLLM-2080Ti-Definitive` releases.
+This changelog tracks releases of H-vLLM separately from upstream vLLM and `weicj/vLLM-2080Ti-Definitive` releases.
 
-## v0.3.5-post4-opt4 (hhd_vllm · Dual RTX 2080 Ti Qwen4)
+## v0.3.5-post4-opt4 (H-vLLM · Dual RTX 2080 Ti Qwen4)
 
-- Rebrands the repository to `hhd_vllm` (first-phase validation targets `Qwen4-35B-A3B` and the Qwen4 family on dual RTX 2080 Ti 22GB NVLink, with generalizable lossless acceleration methods planned for RTX 30-series and additional models).
+- Rebrands the repository to `H-vLLM` (first-phase validation targets `Qwen4-35B-A3B` and the Qwen4 family on dual RTX 2080 Ti 22GB NVLink, with generalizable lossless acceleration methods planned for RTX 30-series and additional models).
 - Consolidates 7 historical overlay layers into a single unified patch (`sm75-extreme-opt4.patch`) and 11 live source-built native extensions (strictly ZERO `--use_fast_math`, removing legacy `--use_fast_math` on `qwen4_sm75_qsa_indexer` and dropping dead `sm75_hc_v3_ext` / `sm75_router_gemm_ext`); restores upstream NVFP4 KV cache support in `qsa.py` and restores `speculator.py` / `sm75_fused_fragments.py` to 0-byte upstream diff.
 - Adds zero-sync general exact `lm_head` sampler (`sm75_exact_lmhead.cu`): 4-bit INT8 Tensor Core Cauchy-Schwarz MIPS pruning (greedy, `T>0` Gumbel-Max, `min_p>0`) + 68-CTA 256-bin parallel boundary-bucket exact sampler (`top_k`, `top_p`, repetition/frequency/presence penalties), lifting all 8 common samplers to `162.85–177.89 tok/s`.
 - Adds single-kernel 68-CTA 8-warp `M=1` fused HC-TP2 (`sm75_hc_fused.cu`), single-kernel `M=1` NVFP4 MoE + SharedDown + 16B `uint4` NVLink prepush, GDN `conv1d + decode + GatedRMSNorm` single-kernel fusion, exact SM75 QSA Top-512 fusion (`sm75_qsa_topk.cu`), and 5-in-1 non-graph PLE `prepare_and_trigger` kernel (200/200 bit-exact, `112.3 -> 5.5 us`), reducing per-step GPU kernel launches from 584 to 378.

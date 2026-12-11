@@ -1,8 +1,8 @@
-# hhd_vllm (Strictly Lossless Extreme Inference Edition)
+# H-vLLM (Strictly Lossless Extreme Inference Edition)
 
 [简体中文（默认首页）](README.md) | [Detailed Technical Notes, KL Audit & SuperGPQA Eval](docs/qwen4-2x2080ti-tp2-optimization.md) | [Changelog](CHANGELOG.md)
 
-**hhd_vllm** focuses on pushing local GPU inference to the hardware limit through reusable, **strictly lossless low-level acceleration methods** (0-ULP weight compression, exact branch-and-bound sampling, single-kernel fused operators, and zero-sync IPC) without degrading output quality or accuracy.
+**H-vLLM** focuses on pushing local GPU inference to the hardware limit through reusable, **strictly lossless low-level acceleration methods** (0-ULP weight compression, exact branch-and-bound sampling, single-kernel fused operators, and zero-sync IPC) without degrading output quality or accuracy.
 
 - **Current Validated Scope (Important)**: Currently, end-to-end adaptation and benchmarking have **only been completed on `2x RTX 2080 Ti 22GB` (SM75 / NVLink / TP2) with `Qwen4-35B-A3B-NVFP4` (plus optional `DFlash2` drafting)**; other GPUs (such as RTX 30/40/50 series) and other models are **not yet adapted or benchmarked**. All custom kernels are gated by SM75 capability checks and safely fall back to upstream paths on non-Turing GPUs. Expanding these lossless methods to RTX 30-series (Ampere) and additional models is planned, and community contributions are welcome.
 - **Foundation & Compliance**: Deeply customized on top of [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (synced to `v0.3.5-post4`) and [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`). Consumes official unmodified checkpoints directly (online 0-ULP compression at load time, no custom weight format). All 11 native extensions compile with strictly ZERO `--use_fast_math` (exact IEEE-754 + FP32 accumulation), preserving all upstream licenses and academic citations.
@@ -76,13 +76,13 @@ Download official weights:
 - Draft (`~790 MB`, optional for pure target mode): `RadixArk/Qwen4-35B-A3B-Dflash2`
 
 ```bash
-git clone -b 0.3.x https://github.com/HHD-Qixuan/hhd_vllm.git
-cd hhd_vllm
+git clone -b 0.3.x https://github.com/HHD-Qixuan/H-vLLM.git
+cd H-vLLM
 
 # 1. Build ~2-min single-layer overlay directly on upstream v0.3.5-post4
 docker build --platform linux/amd64 \
   -f docker/sm75/Dockerfile.qwen4-tp2-overlay \
-  -t hhd_vllm:v0.3.5-post4-opt4 .
+  -t h-vllm:v0.3.5-post4-opt4 .
 
 # 2. Edit MODEL_DIR, DRAFT_DIR, CACHE_DIR, GPU_DEVICES and start
 cp tools/qwen4_2x2080ti_opt.env.example qwen4_2x2080ti.env

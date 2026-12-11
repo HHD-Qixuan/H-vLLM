@@ -1,8 +1,8 @@
-# hhd_vllm（严格无损极致推理发行版）
+# H-vLLM（严格无损极致推理发行版）
 
 [English](README.en.md) | [详细技术方案、KL 审计与 SuperGPQA 评测](docs/qwen4-2x2080ti-tp2-optimization.zh-CN.md) | [更新日志](CHANGELOG.md)
 
-**hhd_vllm** 致力于在保证输出精度与质量严格可靠的前提下，沉淀可复用的**严格无损底层推理加速方法**（0-ULP 无损权重压缩、精确剪枝采样器、单核融合算子与零同步通信），把本地 GPU 推理速度推到硬件极限。
+**H-vLLM** 致力于在保证输出精度与质量严格可靠的前提下，沉淀可复用的**严格无损底层推理加速方法**（0-ULP 无损权重压缩、精确剪枝采样器、单核融合算子与零同步通信），把本地 GPU 推理速度推到硬件极限。
 
 - **当前已验证范围（请务必注意）**：目前**仅针对双 RTX 2080 Ti 22GB（SM75 / NVLink / TP2）这一套硬件和 `Qwen4-35B-A3B-NVFP4`（含可选 `DFlash2` 草稿）这一模型完成了端到端适配与实测验收**，其他显卡（如 30/40/50 系）与其他模型**尚未适配与实测**。全部定制算子均受 `SM75` 能力门控保护，在非 2080 Ti 显卡上会自动安全回退上游默认路径而不会崩溃；后续计划基于同一套无损加速思路逐步向 RTX 30 系（Ampere）及更多模型扩展，欢迎社区共建。
 - **底座与合规**：基于上游 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（已同步至 `v0.3.5-post4`）和官方 [vLLM](https://github.com/vllm-project/vllm)（`v0.34.0`）深度魔改，直接读取官方原版权重文件（不改写权重格式），全部 11 个原生扩展均禁用 `--use_fast_math`（严格 IEEE-754 + FP32 累加），完整保留上游许可证与论文/项目署名。
@@ -85,12 +85,12 @@
 直接基于上游已发布的 `v0.3.5-post4` 预构建镜像编译全部 11 个 SM75 原生扩展（无需从头编 vLLM）：
 
 ```bash
-git clone -b 0.3.x https://github.com/HHD-Qixuan/hhd_vllm.git
-cd hhd_vllm
+git clone -b 0.3.x https://github.com/HHD-Qixuan/H-vLLM.git
+cd H-vLLM
 
 docker build --platform linux/amd64 \
   -f docker/sm75/Dockerfile.qwen4-tp2-overlay \
-  -t hhd_vllm:v0.3.5-post4-opt4 .
+  -t h-vllm:v0.3.5-post4-opt4 .
 ```
 
 说明：如果本地已有旧版 `v0.3.5-post1/2/3` 镜像，可追加 `--build-arg BASE_IMAGE=ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post1`，脚本会自动补齐上游增量。

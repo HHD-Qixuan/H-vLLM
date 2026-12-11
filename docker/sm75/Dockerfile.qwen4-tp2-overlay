@@ -1,4 +1,4 @@
-# Fast single-layer overlay for hhd_vllm (currently validated on Qwen4-35B-A3B
+# Fast single-layer overlay for H-vLLM (currently validated on Qwen4-35B-A3B
 # on 2x RTX 2080 Ti 22GB NVLink TP2).
 # Builds in ~2 min directly on top of the published upstream GHCR image
 # (supports v0.3.5-post4 natively and auto-upgrades v0.3.5-post1/post2/post3).
@@ -6,7 +6,7 @@
 # Usage from repository root:
 #   docker build --platform linux/amd64 \
 #     -f docker/sm75/Dockerfile.qwen4-tp2-overlay \
-#     -t hhd_vllm:v0.3.5-post4-opt4 .
+#     -t h-vllm:v0.3.5-post4-opt4 .
 
 ARG BASE_IMAGE=ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post4
 FROM ${BASE_IMAGE}
@@ -15,8 +15,8 @@ USER root
 ARG BASE_IMAGE=ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post4
 ARG MAX_JOBS=4
 
-LABEL org.opencontainers.image.title="hhd_vllm (Strictly Lossless Extreme Inference Overlay)" \
-      org.opencontainers.image.source="https://github.com/HHD-Qixuan/hhd_vllm" \
+LABEL org.opencontainers.image.title="H-vLLM (Strictly Lossless Extreme Inference Overlay)" \
+      org.opencontainers.image.source="https://github.com/HHD-Qixuan/H-vLLM" \
       org.opencontainers.image.base.name="${BASE_IMAGE}" \
       org.opencontainers.image.licenses="Apache-2.0 AND MIT"
 
@@ -127,5 +127,5 @@ for name, rel, syms in exts:
     spec.loader.exec_module(mod)
     for s in syms:
         assert hasattr(mod, s), f"Missing {name}.{s}"
-print("hhd_vllm v0.3.5-post4-opt4 overlay verification OK (11 extensions, 0 dead .so, 0 fast_math)")
+print("H-vLLM v0.3.5-post4-opt4 overlay verification OK (11 extensions, 0 dead .so, 0 fast_math)")
 PY
