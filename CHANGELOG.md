@@ -1,6 +1,15 @@
 # Changelog
 
-This changelog tracks releases of vLLM 2080 Ti Definitive Edition separately from upstream vLLM releases.
+This changelog tracks releases of hhd_vllm separately from upstream vLLM and `weicj/vLLM-2080Ti-Definitive` releases.
+
+## v0.3.5-post4-opt4 (hhd_vllm · Dual RTX 2080 Ti Qwen4)
+
+- Rebrands the repository to `hhd_vllm` (first-phase validation targets `Qwen4-35B-A3B` and the Qwen4 family on dual RTX 2080 Ti 22GB NVLink, with generalizable lossless acceleration methods planned for RTX 30-series and additional models).
+- Consolidates 7 historical overlay layers into a single unified patch (`sm75-extreme-opt4.patch`) and 11 live source-built native extensions (strictly ZERO `--use_fast_math`, removing legacy `--use_fast_math` on `qwen4_sm75_qsa_indexer` and dropping dead `sm75_hc_v3_ext` / `sm75_router_gemm_ext`); restores upstream NVFP4 KV cache support in `qsa.py` and restores `speculator.py` / `sm75_fused_fragments.py` to 0-byte upstream diff.
+- Adds zero-sync general exact `lm_head` sampler (`sm75_exact_lmhead.cu`): 4-bit INT8 Tensor Core Cauchy-Schwarz MIPS pruning (greedy, `T>0` Gumbel-Max, `min_p>0`) + 68-CTA 256-bin parallel boundary-bucket exact sampler (`top_k`, `top_p`, repetition/frequency/presence penalties), lifting all 8 common samplers to `162.85–177.89 tok/s`.
+- Adds single-kernel 68-CTA 8-warp `M=1` fused HC-TP2 (`sm75_hc_fused.cu`), single-kernel `M=1` NVFP4 MoE + SharedDown + 16B `uint4` NVLink prepush, GDN `conv1d + decode + GatedRMSNorm` single-kernel fusion, exact SM75 QSA Top-512 fusion (`sm75_qsa_topk.cu`), and 5-in-1 non-graph PLE `prepare_and_trigger` kernel (200/200 bit-exact, `112.3 -> 5.5 us`), reducing per-step GPU kernel launches from 584 to 378.
+- On `2x RTX 2080 Ti 22GB` (250 W, TP2, FP8 KV, single-stream decode): pure `T=1` no-draft reaches **`179.96 tok/s`** (`5.56 ms`, `+102.3%` vs upstream `v0.3.5-post4`), `C4K 175.81`, `C32K 173.72`, `zh_4k 175.30`; `T=8` DFlash2 reaches **`671.08 tok/s`** (`S32K`, `11.90 ms`), `662.55` (`S4K`), `383.27` (`C4K`), `365.18` (`C32K`), `219.72` (`zh_4k`).
+- Quality verification: 20-prompt no-prefix-cache KL audit (`6.83e-4` decode median, `98.21%` top-1 agreement, `15/20` exact vs upstream) and paired **SuperGPQA** 13-discipline evaluation (260 runs: `148/260 = 56.92%` vs unmodified upstream `142/260 = 54.62%`, McNemar `p=0.4296`, `1.94x` faster); multimodal PNG, Thinking, Tool-Calling, and 66K Needle all PASS.
 
 ## v0.3.5-post4-opt3 (Qwen4 2x RTX 2080 Ti Fork)
 

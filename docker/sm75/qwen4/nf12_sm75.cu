@@ -330,11 +330,38 @@ __device__ __forceinline__ float2 half2_to_float2(uint32_t packed_h2) {
   return __half22float2(h2);
 }
 
-template <int Warps>
+__device__ __forceinline__ uint32_t prepush_clear_pos_zero_u16x2(uint32_t v) {
+  uint32_t lo = v & 0xFFFFu;
+  uint32_t hi = v & 0xFFFF0000u;
+  lo = (lo == 0u) ? 0x8000u : lo;
+  hi = (hi == 0u) ? 0x80000000u : hi;
+  return lo | hi;
+}
+
+__device__ __forceinline__ uint4 prepush_clear_pos_zero_u4(uint4 v) {
+  v.x = prepush_clear_pos_zero_u16x2(v.x);
+  v.y = prepush_clear_pos_zero_u16x2(v.y);
+  v.z = prepush_clear_pos_zero_u16x2(v.z);
+  v.w = prepush_clear_pos_zero_u16x2(v.w);
+  return v;
+}
+
+__device__ __forceinline__ void prepush_st_volatile_u32(uint32_t* ptr, uint32_t v) {
+  asm volatile("st.volatile.global.u32 [%0], %1;" :: "l"(ptr), "r"(v));
+}
+
+__device__ __forceinline__ void prepush_st_volatile_u4(uint4* ptr, uint4 v) {
+  asm volatile("st.volatile.global.v4.b32 [%4], {%0, %1, %2, %3};"
+               :: "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(ptr));
+}
+
+template <int Warps, bool PREPUSH = false>
 __global__ void __launch_bounds__(Warps * 32) gemv_four_rows_sm75(
     const __half* __restrict__ x, const uint8_t* __restrict__ weights,
     const uint4* __restrict__ escapes, uint32_t base_x4, int kb,
-    const __half* __restrict__ bias, __half* __restrict__ output) {
+    const __half* __restrict__ bias, __half* __restrict__ output,
+    uint32_t* __restrict__ peer_prepush_u32 = nullptr,
+    const uint32_t* __restrict__ d_prepush_seq = nullptr) {
   constexpr int Parts = Warps * 4;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -347,9 +374,9 @@ __global__ void __launch_bounds__(Warps * 32) gemv_four_rows_sm75(
   uint4 loaded[3];
   if (part < kb) {
     const uint8_t* ptr = first + static_cast<size_t>(part) * kSuperAtomBytes;
-    loaded[0] = __ldg(reinterpret_cast<const uint4*>(ptr));
-    loaded[1] = __ldg(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
-    loaded[2] = __ldg(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+    loaded[0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+    loaded[1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+    loaded[2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
   }
 
   for (int p = part; p < kb; p += Parts) {
@@ -357,9 +384,9 @@ __global__ void __launch_bounds__(Warps * 32) gemv_four_rows_sm75(
     decode_fp16_fragments_4(loaded, base_x4, escapes, values);
     if (p + Parts < kb) {
       const uint8_t* ptr = first + static_cast<size_t>(p + Parts) * kSuperAtomBytes;
-      loaded[0] = __ldg(reinterpret_cast<const uint4*>(ptr));
-      loaded[1] = __ldg(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
-      loaded[2] = __ldg(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+      loaded[0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+      loaded[1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+      loaded[2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -396,7 +423,19 @@ __global__ void __launch_bounds__(Warps * 32) gemv_four_rows_sm75(
     for (int w = 1; w < Warps; ++w) sum += partial[w][col];
     const int n = (blockIdx.x / 4) * 16 + (blockIdx.x & 3) * 2 + (col & 1) + (col >> 1) * 8;
     if (bias != nullptr) sum += __half2float(bias[n]);
-    output[n] = __float2half_rn(sum);
+    const __half h = __float2half_rn(sum);
+    output[n] = h;
+    if constexpr (PREPUSH) {
+      const uint32_t lo16 = static_cast<uint32_t>(__half_as_ushort(h));
+      const uint32_t hi16 = __shfl_xor_sync(0xFu, lo16, 1);
+      if ((col & 1) == 0) {
+        const uint32_t seq = d_prepush_seq[0];
+        const uint32_t packed = prepush_clear_pos_zero_u16x2(lo16 | (hi16 << 16));
+        prepush_st_volatile_u32(
+            peer_prepush_u32 + static_cast<size_t>(seq & 3U) * 1024 + (n >> 1),
+            packed);
+      }
+    }
   }
 }
 
@@ -772,7 +811,8 @@ torch::Tensor decode_fp16(torch::Tensor packed, torch::Tensor escapes, int64_t e
 void gemv_sm75_launch(
     torch::Tensor x, torch::Tensor packed, torch::Tensor escapes, int64_t exp_base,
     int64_t N, int64_t K, c10::optional<torch::Tensor> bias, torch::Tensor y,
-    int64_t rows_per_cta, int64_t warps) {
+    int64_t rows_per_cta, int64_t warps,
+    uint64_t peer_prepush_ptr = 0ULL, uint64_t d_prepush_seq_ptr = 0ULL) {
   const c10::cuda::CUDAGuard device_guard(x.device());
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   const __half* xp = reinterpret_cast<const __half*>(x.data_ptr<at::Half>());
@@ -792,13 +832,22 @@ void gemv_sm75_launch(
       case 16: gemv_one_row_sm75<16><<<grid, 512, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp); break;
       default: TORCH_CHECK(false, "Unsupported warps for 1-row GEMV");
     }
+  } else if (peer_prepush_ptr != 0ULL && d_prepush_seq_ptr != 0ULL && N == 2048) {
+    const int grid = static_cast<int>(N / 4);
+    auto* pp_u32 = reinterpret_cast<uint32_t*>(peer_prepush_ptr);
+    const auto* seq_ptr = reinterpret_cast<const uint32_t*>(d_prepush_seq_ptr);
+    switch (warps) {
+      case 2: gemv_four_rows_sm75<2, true><<<grid, 64, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp, pp_u32, seq_ptr); break;
+      case 4: gemv_four_rows_sm75<4, true><<<grid, 128, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp, pp_u32, seq_ptr); break;
+      default: gemv_four_rows_sm75<2, true><<<grid, 64, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp, pp_u32, seq_ptr); break;
+    }
   } else {
     const int grid = static_cast<int>(N / 4);
     switch (warps) {
-      case 1: gemv_four_rows_sm75<1><<<grid, 32, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp); break;
-      case 2: gemv_four_rows_sm75<2><<<grid, 64, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp); break;
-      case 4: gemv_four_rows_sm75<4><<<grid, 128, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp); break;
-      case 8: gemv_four_rows_sm75<8><<<grid, 256, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp); break;
+      case 1: gemv_four_rows_sm75<1, false><<<grid, 32, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp); break;
+      case 2: gemv_four_rows_sm75<2, false><<<grid, 64, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp); break;
+      case 4: gemv_four_rows_sm75<4, false><<<grid, 128, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp); break;
+      case 8: gemv_four_rows_sm75<8, false><<<grid, 256, 0, stream>>>(xp, wp, ep, bx4, kb, bp, yp); break;
       default: TORCH_CHECK(false, "Unsupported warps for 4-row GEMV");
     }
   }
@@ -969,9 +1018,9 @@ __global__ void __launch_bounds__(Warps * 32) nf12_hc_down_silu_m1_4row(
   uint4 loaded[3];
   if (part < kb) {
     const uint8_t* ptr = first + static_cast<size_t>(part) * kSuperAtomBytes;
-    loaded[0] = __ldg(reinterpret_cast<const uint4*>(ptr));
-    loaded[1] = __ldg(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
-    loaded[2] = __ldg(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+    loaded[0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+    loaded[1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+    loaded[2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
   }
 
   for (int p = part; p < kb; p += Parts) {
@@ -979,9 +1028,9 @@ __global__ void __launch_bounds__(Warps * 32) nf12_hc_down_silu_m1_4row(
     decode_fp16_fragments_4(loaded, base_x4, escapes, values);
     if (p + Parts < kb) {
       const uint8_t* ptr = first + static_cast<size_t>(p + Parts) * kSuperAtomBytes;
-      loaded[0] = __ldg(reinterpret_cast<const uint4*>(ptr));
-      loaded[1] = __ldg(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
-      loaded[2] = __ldg(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+      loaded[0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+      loaded[1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+      loaded[2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -2841,9 +2890,9 @@ __global__ void __launch_bounds__(Warps * 32) nf12_router_topk_m1_256_k8_kernel(
   uint4 loaded[3];
   if (part < kb) {
     const uint8_t* ptr = first + static_cast<size_t>(part) * kSuperAtomBytes;
-    loaded[0] = __ldg(reinterpret_cast<const uint4*>(ptr));
-    loaded[1] = __ldg(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
-    loaded[2] = __ldg(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+    loaded[0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+    loaded[1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+    loaded[2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
   }
 
   for (int p = part; p < kb; p += Parts) {
@@ -2851,9 +2900,9 @@ __global__ void __launch_bounds__(Warps * 32) nf12_router_topk_m1_256_k8_kernel(
     decode_fp16_fragments_4(loaded, base_x4, escapes, values);
     if (p + Parts < kb) {
       const uint8_t* ptr = first + static_cast<size_t>(p + Parts) * kSuperAtomBytes;
-      loaded[0] = __ldg(reinterpret_cast<const uint4*>(ptr));
-      loaded[1] = __ldg(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
-      loaded[2] = __ldg(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+      loaded[0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+      loaded[1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+      loaded[2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -3243,9 +3292,9 @@ __global__ void __launch_bounds__(HalfWarps * 64) nf12_gate_up_silu_m1_4row(
   uint4 loaded[3];
   if (part < kb) {
     const uint8_t* ptr = first + static_cast<size_t>(part) * kSuperAtomBytes;
-    loaded[0] = __ldg(reinterpret_cast<const uint4*>(ptr));
-    loaded[1] = __ldg(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
-    loaded[2] = __ldg(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+    loaded[0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+    loaded[1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+    loaded[2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
   }
 
   for (int p = part; p < kb; p += Parts) {
@@ -3253,9 +3302,9 @@ __global__ void __launch_bounds__(HalfWarps * 64) nf12_gate_up_silu_m1_4row(
     decode_fp16_fragments_4(loaded, base_x4, escapes, values);
     if (p + Parts < kb) {
       const uint8_t* ptr = first + static_cast<size_t>(p + Parts) * kSuperAtomBytes;
-      loaded[0] = __ldg(reinterpret_cast<const uint4*>(ptr));
-      loaded[1] = __ldg(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
-      loaded[2] = __ldg(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+      loaded[0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+      loaded[1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+      loaded[2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -3492,9 +3541,9 @@ __global__ void __launch_bounds__(Warps * 32) nf12_down_scaled_add_m1_4row(
   uint4 loaded[3];
   if (part < kb) {
     const uint8_t* ptr = first + static_cast<size_t>(part) * kSuperAtomBytes;
-    loaded[0] = __ldg(reinterpret_cast<const uint4*>(ptr));
-    loaded[1] = __ldg(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
-    loaded[2] = __ldg(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+    loaded[0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+    loaded[1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+    loaded[2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
   }
 
   for (int p = part; p < kb; p += Parts) {
@@ -3502,9 +3551,9 @@ __global__ void __launch_bounds__(Warps * 32) nf12_down_scaled_add_m1_4row(
     decode_fp16_fragments_4(loaded, base_x4, escapes, values);
     if (p + Parts < kb) {
       const uint8_t* ptr = first + static_cast<size_t>(p + Parts) * kSuperAtomBytes;
-      loaded[0] = __ldg(reinterpret_cast<const uint4*>(ptr));
-      loaded[1] = __ldg(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
-      loaded[2] = __ldg(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+      loaded[0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+      loaded[1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+      loaded[2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -3562,6 +3611,105 @@ __global__ void __launch_bounds__(Warps * 32) nf12_down_scaled_add_m1_4row(
       if (gate_scale != nullptr) h = __float2half_rn(__half2float(h) * gate_scale[0]);
       if (accumulate) h = __float2half_rn(__half2float(h) + __half2float(inout[n]));
       inout[n] = h;
+    }
+  }
+}
+
+// Phase 4 Track C3: Lean M=1 Tensor Core Down Proj * gate_scale[0] (+ optional in-place add).
+// 1-token SMEM partial[Warps][16] (256B vs 2560B), g==0 x-load, non-volatile __ldcs streaming weights.
+template <int Warps, bool PREPUSH = false>
+__global__ void __launch_bounds__(Warps * 32) nf12_down_scaled_add_m1_mma(
+    const __half* __restrict__ x,
+    const uint8_t* __restrict__ weights,
+    const uint4* __restrict__ escapes,
+    uint32_t base_x4,
+    int kb,
+    const float* __restrict__ gate_scale,
+    bool accumulate,
+    __half* __restrict__ inout,
+    uint4* __restrict__ peer_prepush_u4 = nullptr,
+    const uint32_t* __restrict__ d_prepush_seq = nullptr) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int tile = blockIdx.x;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const uint8_t* first =
+      weights + (static_cast<size_t>(tile) * kb + warp) * kSuperAtomBytes + lane * 16;
+
+  uint4 ring[2][3];
+  float acc[4]{};
+#pragma unroll
+  for (int d = 0; d < 2; ++d) {
+    if (warp + d * Warps < kb) {
+      const uint8_t* ptr = first + static_cast<size_t>(d * Warps) * kSuperAtomBytes;
+      ring[d][0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+      ring[d][1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+      ring[d][2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+    }
+  }
+
+  const __half* x_base = x + 2 * t;
+  for (int step = 0; warp + step * Warps < kb; step += 2) {
+#pragma unroll
+    for (int d = 0; d < 2; ++d) {
+      const int p = warp + (step + d) * Warps;
+      if (p < kb) {
+        uint32_t a[4][4];
+        decode_fp16_fragments_4(ring[d], base_x4, escapes, a);
+        if (p + 2 * Warps < kb) {
+          const uint8_t* ptr = first + static_cast<size_t>((step + d + 2) * Warps) * kSuperAtomBytes;
+          ring[d][0] = __ldcs(reinterpret_cast<const uint4*>(ptr));
+          ring[d][1] = __ldcs(reinterpret_cast<const uint4*>(ptr + kPlaneBytes));
+          ring[d][2] = __ldcs(reinterpret_cast<const uint4*>(ptr + 2 * kPlaneBytes));
+        }
+#pragma unroll
+        for (int atom = 0; atom < 4; ++atom) {
+          const int k_off = p * 64 + atom * 16;
+          uint32_t b0 = 0u, b1 = 0u;
+          if (g == 0) {
+            b0 = __ldg(reinterpret_cast<const uint32_t*>(x_base + k_off));
+            b1 = __ldg(reinterpret_cast<const uint32_t*>(x_base + k_off + 8));
+          }
+          mma_fp16_1688(acc, a[atom][0], a[atom][1], b0);
+          mma_fp16_1688(acc, a[atom][2], a[atom][3], b1);
+        }
+      }
+    }
+  }
+
+  __shared__ float partial[Warps][16];
+  __shared__ __half sOut[16];
+  if (t == 0) {
+    partial[warp][g] = acc[0];
+    partial[warp][g + 8] = acc[2];
+  }
+  __syncthreads();
+  if (tid < 16) {
+    float sum = partial[0][tid];
+#pragma unroll
+    for (int w = 1; w < Warps; ++w) sum += partial[w][tid];
+    const int n = tile * 16 + tid;
+    __half h = __float2half_rn(sum);
+    if (gate_scale != nullptr) h = __float2half_rn(__half2float(h) * gate_scale[0]);
+    if (accumulate) h = __float2half_rn(__half2float(h) + __half2float(inout[n]));
+    inout[n] = h;
+    if constexpr (PREPUSH) {
+      sOut[tid] = h;
+    }
+  }
+  if constexpr (PREPUSH) {
+    if (tid < 32) {
+      __syncwarp();
+      if (tid < 2) {
+        const uint32_t seq = d_prepush_seq[0];
+        const uint4 v = reinterpret_cast<const uint4*>(sOut)[tid];
+        prepush_st_volatile_u4(
+            peer_prepush_u4 + static_cast<size_t>(seq & 3U) * 256 + tile * 2 + tid,
+            prepush_clear_pos_zero_u4(v));
+      }
     }
   }
 }
@@ -3786,7 +3934,9 @@ void nf12_down_scaled_add_launch(
     c10::optional<torch::Tensor> gate_scale,
     bool accumulate,
     torch::Tensor inout,
-    bool force_mma) {
+    bool force_mma,
+    uint64_t peer_prepush_ptr = 0ULL,
+    uint64_t d_prepush_seq_ptr = 0ULL) {
   const c10::cuda::CUDAGuard device_guard(x.device());
   const int M = static_cast<int>(x.size(0));
   const int kb = static_cast<int>(K / 64);
@@ -3812,7 +3962,17 @@ void nf12_down_scaled_add_launch(
   }
 
   const int grid = static_cast<int>(N / 16);
-  if (M <= 8) {
+  if (M == 1) {
+    if (peer_prepush_ptr != 0ULL && d_prepush_seq_ptr != 0ULL && N == 2048) {
+      nf12_down_scaled_add_m1_mma<4, true><<<grid, 128, 0, stream>>>(
+          xp, wp, ep, bx4, kb, gsp, accumulate, iop,
+          reinterpret_cast<uint4*>(peer_prepush_ptr),
+          reinterpret_cast<const uint32_t*>(d_prepush_seq_ptr));
+    } else {
+      nf12_down_scaled_add_m1_mma<4, false><<<grid, 128, 0, stream>>>(
+          xp, wp, ep, bx4, kb, gsp, accumulate, iop);
+    }
+  } else if (M <= 8) {
     nf12_down_scaled_add_mma<4, 1><<<grid, 128, 0, stream>>>(
         xp, M, wp, ep, bx4, kb, static_cast<int>(N), gsp, accumulate, iop);
   } else if (M <= 16) {
@@ -4254,7 +4414,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("encode_fp16", &nf12_sm75::encode_fp16, "Bit-exact FP16-NF12 GPU encoder");
   m.def("decode_fp16", &nf12_sm75::decode_fp16, "Bit-exact FP16-NF12 GPU decoder");
   m.def("decode_fp16_into", &nf12_sm75::decode_fp16_into, "Bit-exact FP16-NF12 slice decoder into scratch");
-  m.def("gemv_sm75", &nf12_sm75::gemv_sm75_launch, "SM75 FP16-NF12 M=1 GEMV");
+  m.def("gemv_sm75", &nf12_sm75::gemv_sm75_launch, "SM75 FP16-NF12 M=1 GEMV",
+        py::arg("x"), py::arg("packed"), py::arg("escapes"), py::arg("exp_base"),
+        py::arg("N"), py::arg("K"), py::arg("bias"), py::arg("y"),
+        py::arg("rows_per_cta"), py::arg("warps"),
+        py::arg("peer_prepush_ptr") = 0ULL, py::arg("d_prepush_seq_ptr") = 0ULL);
   m.def("small_m_mma_sm75", &nf12_sm75::small_m_mma_sm75_launch, "SM75 FP16-NF12 M=2..32 Tensor Core 1-kernel MMA");
   m.def("nf12_hc_down_silu", &nf12_sm75::nf12_hc_down_silu_launch, "SM75 FP16-NF12 Fused HC Down + SiLU + Inject");
   m.def("nf12_hc_up_gate_mix", &nf12_sm75::nf12_hc_up_gate_mix_launch, "SM75 FP16-NF12 Fused HC Up + Gate Mix");
@@ -4275,7 +4439,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("nf12_gate_up_silu", &nf12_sm75::nf12_gate_up_silu_launch,
         "SM75 FP16-NF12 Fused Gate+Up+SiLU (+ optional parallel shared gate)");
   m.def("nf12_down_scaled_add", &nf12_sm75::nf12_down_scaled_add_launch,
-        "SM75 FP16-NF12 Fused Down * gate_scale + optional in-place add");
+        "SM75 FP16-NF12 Fused Down * gate_scale + optional in-place add",
+        py::arg("x"), py::arg("packed"), py::arg("escapes"), py::arg("exp_base"),
+        py::arg("N"), py::arg("K"), py::arg("gate_scale"), py::arg("accumulate"),
+        py::arg("inout"), py::arg("force_mma"),
+        py::arg("peer_prepush_ptr") = 0ULL, py::arg("d_prepush_seq_ptr") = 0ULL);
   m.def("nf12_router_shared_gate_up_m1", &nf12_sm75::nf12_router_shared_gate_up_m1_launch,
         "Phase 3 Track 5A: Single-stream fused M=1 Router+TopK + Shared GateUp+SiLU (+ Shared Gate)");
   m.def("nf12_router_topk_softmax_1bar_256_k8", &nf12_sm75::nf12_router_topk_softmax_1bar_256_k8_launch,

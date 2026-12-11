@@ -25,18 +25,19 @@ def get_extensions(site: Path):
     return (
         ("qwen4_sm75_gdn", "gdn_checkpoints.cu", site, True, ["-DQWEN4_SM75_GDN_COLS=1"]),
         ("qwen4_sm75_qsa_wmma", "qsa_sm75_wmma.cu", qwen4, False, []),
-        ("qwen4_sm75_qsa_paged", "qsa_sm75_paged.cu", qwen4 / "ops", True, ["--use_fast_math"]),
-        ("qwen4_sm75_qsa_indexer", "qsa_sm75_indexer.cu", qwen4 / "ops", True, ["--use_fast_math"]),
+        ("qwen4_sm75_qsa_paged", "qsa_sm75_paged.cu", qwen4 / "ops", True, []),
+        ("qwen4_sm75_qsa_indexer", "qsa_sm75_indexer.cu", qwen4 / "ops", True, ["-lineinfo"]),
         ("qwen4_sm75_dcp_direct_fp32", "dcp_direct_a2a_fp32.cu", qwen4, False, []),
-        # Strictly exact IEEE-754 (no --use_fast_math) SM75 deep-opt kernels
-        ("sm75_hc_v3_ext", "sm75_hc.cu", qwen4, True, []),
-        ("sm75_moe_ops_ext", "sm75_moe_ops.cu", router, True, []),
-        ("sm75_router_gemm_ext", "sm75_router_gemm.cu", router, True, []),
-        ("nf12_sm75_ext", "nf12_sm75.cu", layers, True, ["--expt-relaxed-constexpr"]),
-        ("sm75_async_ple_ext", "sm75_async_ple.cu", qwen4, True, []),
-        ("sm75_ipc_ops_ext", "sm75_ipc_ops.cu", qwen4, True, ["--expt-relaxed-constexpr"]),
-        ("sm75_nvfp4_moe_ext", "sm75_nvfp4_moe.cu", experts, True, ["--expt-relaxed-constexpr"]),
-        ("sm75_gdn_decode_ext", "sm75_gdn_decode.cu", gdn, True, ["--expt-relaxed-constexpr"]),
+        # Strictly exact IEEE-754 (ZERO --use_fast_math) SM75 extreme-opt4 kernels
+        ("nf12_sm75_ext", "nf12_sm75.cu", layers, True, ["--expt-relaxed-constexpr", "-lineinfo"]),
+        ("sm75_hc_fused_ext", "sm75_hc_fused.cu", qwen4, True, ["--expt-relaxed-constexpr", "-lineinfo"]),
+        ("sm75_ipc_ops_ext", "sm75_ipc_ops.cu", qwen4, True, ["--expt-relaxed-constexpr", "-lineinfo"]),
+        ("sm75_nvfp4_moe_ext", "sm75_nvfp4_moe.cu", experts, True, ["--expt-relaxed-constexpr", "-lineinfo"]),
+        ("sm75_gdn_decode_ext", "sm75_gdn_decode.cu", gdn, True, ["--expt-relaxed-constexpr", "-lineinfo"]),
+        ("sm75_exact_lmhead_ext", "sm75_exact_lmhead.cu", layers, True, ["--expt-relaxed-constexpr", "-lineinfo"]),
+        ("sm75_qsa_topk_ext", "sm75_qsa_topk.cu", qwen4 / "ops", True, ["--expt-relaxed-constexpr", "-lineinfo"]),
+        ("sm75_async_ple_ext", "sm75_async_ple.cu", qwen4, True, ["--expt-relaxed-constexpr", "-lineinfo"]),
+        ("sm75_moe_ops_ext", "sm75_moe_ops.cu", router, True, ["--expt-relaxed-constexpr", "-lineinfo"]),
     )
 
 
@@ -51,7 +52,7 @@ def build_one(source: Path, entry) -> None:
             name=name,
             sources=[str(source / filename)],
             build_directory=build_dir,
-            extra_cuda_cflags=["-O3", *defines],
+            extra_cuda_cflags=["-O3", "-gencode=arch=compute_75,code=sm_75", *defines],
             extra_cflags=["-O3"],
             is_python_module=python_module,
         )

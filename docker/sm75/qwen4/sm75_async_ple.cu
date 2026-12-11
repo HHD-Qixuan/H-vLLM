@@ -315,6 +315,289 @@ void init_async_ple(
     g_state.initialized = true;
 }
 
+__device__ __forceinline__ int64_t load_int_any(const void* ptr, int64_t idx, bool is_i64) {
+    return is_i64 ? static_cast<const int64_t*>(ptr)[idx]
+                  : static_cast<int64_t>(static_cast<const int32_t*>(ptr)[idx]);
+}
+
+__global__ void prepare_and_trigger_ple_kernel(
+    const void* __restrict__ input_ids,
+    bool input_ids_i64,
+    const void* __restrict__ in_qsl,
+    bool in_qsl_i64,
+    const void* __restrict__ idx_mapping,
+    bool idx_mapping_i64,
+    const void* __restrict__ num_computed,
+    bool num_computed_i64,
+    const void* __restrict__ all_token_ids,
+    bool all_token_ids_i64,
+    int64_t stride_all_tok,
+    int32_t* __restrict__ ple_qsl,
+    int32_t* __restrict__ ngram_ctx,
+    int64_t stride_ctx,
+    const int64_t* __restrict__ multipliers,
+    const int64_t* __restrict__ sizes,
+    const int64_t* __restrict__ offsets,
+    int32_t num_tokens,
+    int32_t num_reqs,
+    int32_t num_reqs_padded,
+    int32_t in_qsl_len,
+    int32_t max_num_reqs,
+    int32_t ctx_len,
+    int32_t heads_per_ngram,
+    int64_t eos_token_id,
+    int64_t* __restrict__ dst_ids,
+    AsyncPleCtrl* __restrict__ mapped_ctrl,
+    uint32_t* __restrict__ d_seq,
+    int32_t* __restrict__ d_pending,
+    bool do_trigger
+) {
+    // 1. Update ple_query_start_loc[0 .. max_num_reqs]
+    const int32_t qsl_tail = static_cast<int32_t>(load_int_any(in_qsl, in_qsl_len - 1, in_qsl_i64));
+    const int32_t copy_end = num_reqs_padded + 1;
+    for (int i = threadIdx.x; i <= max_num_reqs; i += blockDim.x) {
+        ple_qsl[i] = (i < copy_end)
+            ? static_cast<int32_t>(load_int_any(in_qsl, i, in_qsl_i64))
+            : qsl_tail;
+    }
+
+    // 2. Update ngram_context[0 .. max_num_reqs-1, 0 .. ctx_len-1]
+    const int32_t total_ctx = max_num_reqs * ctx_len;
+    const int32_t eos_i32 = static_cast<int32_t>(eos_token_id);
+    for (int idx = threadIdx.x; idx < total_ctx; idx += blockDim.x) {
+        const int32_t req_slot = idx / ctx_len;
+        const int32_t c = idx - req_slot * ctx_len;
+        int32_t val = eos_i32;
+        if (req_slot < num_reqs) {
+            const int64_t req_idx = load_int_any(idx_mapping, req_slot, idx_mapping_i64);
+            const int64_t ctx_end = load_int_any(num_computed, req_idx, num_computed_i64);
+            const int64_t tok_pos = ctx_end + static_cast<int64_t>(c) - static_cast<int64_t>(ctx_len);
+            if (tok_pos >= 0) {
+                val = static_cast<int32_t>(
+                    load_int_any(all_token_ids, req_idx * stride_all_tok + tok_pos, all_token_ids_i64)
+                );
+            }
+        }
+        ngram_ctx[static_cast<int64_t>(req_slot) * stride_ctx + c] = val;
+    }
+
+    __syncthreads();
+
+    // 3. Compute exact PLE n-gram hash IDs directly into dst_ids (mapped host pinned buffer)
+    const int32_t ngram_heads = ctx_len * heads_per_ngram;
+    const int32_t num_ids = num_tokens * ngram_heads;
+    const uint64_t mult0 = static_cast<uint64_t>(multipliers[0]);
+
+    for (int idx = threadIdx.x; idx < num_ids; idx += blockDim.x) {
+        const int32_t tok = idx / ngram_heads;
+        const int32_t g = idx - tok * ngram_heads;
+
+        // Binary search request index matching _ple_ngram_ids_kernel exactly
+        int32_t lo = 1;
+        int32_t hi = max_num_reqs + 1;
+        while (lo < hi) {
+            const int32_t mid = (lo + hi) >> 1;
+            const int32_t qmid = (mid <= max_num_reqs) ? ple_qsl[mid] : 0;
+            if (qmid <= tok) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        int32_t req = lo - 1;
+        if (req >= max_num_reqs) req = max_num_reqs - 1;
+        const int32_t request_start = ple_qsl[req];
+        const int32_t chunk_pos = tok - request_start;
+
+        const int64_t cur_tok = load_int_any(input_ids, tok, input_ids_i64);
+        uint64_t umixed = static_cast<uint64_t>(cur_tok) * mult0;
+        const int32_t ngram_order = (g / heads_per_ngram) + 2;
+
+        bool crossed = false;
+        for (int32_t shift = 1; shift <= ctx_len; ++shift) {
+            int64_t cand;
+            if (chunk_pos >= shift) {
+                cand = load_int_any(input_ids, tok - shift, input_ids_i64);
+            } else {
+                const int32_t ctx_col = ctx_len - shift + chunk_pos;
+                cand = static_cast<int64_t>(
+                    ngram_ctx[static_cast<int64_t>(req) * stride_ctx + ctx_col]
+                );
+            }
+            if (crossed) {
+                cand = eos_token_id;
+            }
+            crossed = crossed || (cand == eos_token_id);
+            if (ngram_order > shift) {
+                const uint64_t mult_s = static_cast<uint64_t>(multipliers[shift]);
+                umixed ^= (static_cast<uint64_t>(cand) * mult_s);
+            }
+        }
+
+        const int64_t mixed = static_cast<int64_t>(umixed);
+        const int64_t sz = sizes[g];
+        int64_t rem = mixed % sz;
+        if (rem < 0) rem += sz;
+        dst_ids[idx] = rem + offsets[g];
+    }
+
+    __syncthreads();
+
+    // 4. Signal async host PLE worker with zero CPU sync
+    if (do_trigger && threadIdx.x == 0) {
+        uint32_t next_seq = (*d_seq) + 1U;
+        *d_seq = next_seq;
+        *d_pending = 1;
+        mapped_ctrl->num_ids = num_ids;
+        __threadfence_system();
+        *reinterpret_cast<volatile uint32_t*>(&mapped_ctrl->req_seq) = next_seq;
+        __threadfence_system();
+    }
+}
+
+inline bool check_int32_or_int64(const torch::Tensor& t, const char* name) {
+    TORCH_CHECK(
+        t.dtype() == torch::kInt32 || t.dtype() == torch::kInt64,
+        name, " must be int32 or int64"
+    );
+    return t.dtype() == torch::kInt64;
+}
+
+void launch_prepare_and_trigger_impl(
+    torch::Tensor input_ids,
+    torch::Tensor in_qsl,
+    torch::Tensor idx_mapping,
+    torch::Tensor num_computed,
+    torch::Tensor all_token_ids,
+    torch::Tensor ple_qsl,
+    torch::Tensor ngram_ctx,
+    torch::Tensor multipliers,
+    torch::Tensor sizes,
+    torch::Tensor offsets,
+    int64_t num_reqs,
+    int64_t num_reqs_padded,
+    int64_t eos_token_id,
+    int64_t heads_per_ngram,
+    int64_t* dst_ids,
+    bool do_trigger
+) {
+    TORCH_CHECK(input_ids.is_cuda() && input_ids.is_contiguous());
+    TORCH_CHECK(in_qsl.is_cuda() && in_qsl.is_contiguous());
+    TORCH_CHECK(idx_mapping.is_cuda() && idx_mapping.is_contiguous());
+    TORCH_CHECK(num_computed.is_cuda() && num_computed.is_contiguous());
+    TORCH_CHECK(all_token_ids.is_cuda() && all_token_ids.dim() == 2 && all_token_ids.stride(1) == 1);
+    TORCH_CHECK(ple_qsl.is_cuda() && ple_qsl.is_contiguous() && ple_qsl.dtype() == torch::kInt32);
+    TORCH_CHECK(ngram_ctx.is_cuda() && ngram_ctx.dim() == 2 && ngram_ctx.stride(1) == 1 && ngram_ctx.dtype() == torch::kInt32);
+    TORCH_CHECK(multipliers.is_cuda() && multipliers.is_contiguous() && multipliers.dtype() == torch::kInt64);
+    TORCH_CHECK(sizes.is_cuda() && sizes.is_contiguous() && sizes.dtype() == torch::kInt64);
+    TORCH_CHECK(offsets.is_cuda() && offsets.is_contiguous() && offsets.dtype() == torch::kInt64);
+
+    const bool input_ids_i64 = check_int32_or_int64(input_ids, "input_ids");
+    const bool in_qsl_i64 = check_int32_or_int64(in_qsl, "in_qsl");
+    const bool idx_mapping_i64 = check_int32_or_int64(idx_mapping, "idx_mapping");
+    const bool num_computed_i64 = check_int32_or_int64(num_computed, "num_computed");
+    const bool all_token_ids_i64 = check_int32_or_int64(all_token_ids, "all_token_ids");
+
+    const int32_t num_tokens = static_cast<int32_t>(input_ids.numel());
+    const int32_t max_num_reqs = static_cast<int32_t>(ngram_ctx.size(0));
+    const int32_t ctx_len = static_cast<int32_t>(ngram_ctx.size(1));
+    const int32_t in_qsl_len = static_cast<int32_t>(in_qsl.numel());
+    const int32_t ngram_heads = ctx_len * static_cast<int32_t>(heads_per_ngram);
+    TORCH_CHECK(ple_qsl.numel() == max_num_reqs + 1);
+    TORCH_CHECK(in_qsl_len >= num_reqs_padded + 1 && num_reqs_padded <= max_num_reqs);
+    TORCH_CHECK(multipliers.numel() >= ctx_len + 1);
+    TORCH_CHECK(sizes.numel() == ngram_heads && offsets.numel() == ngram_heads);
+    if (do_trigger) {
+        TORCH_CHECK(g_state.initialized, "Async PLE not initialized");
+        TORCH_CHECK(static_cast<int64_t>(num_tokens) * ngram_heads <= g_state.max_ids, "num_ids exceeds max_ids");
+    }
+
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    prepare_and_trigger_ple_kernel<<<1, 256, 0, stream>>>(
+        input_ids.data_ptr(),
+        input_ids_i64,
+        in_qsl.data_ptr(),
+        in_qsl_i64,
+        idx_mapping.data_ptr(),
+        idx_mapping_i64,
+        num_computed.data_ptr(),
+        num_computed_i64,
+        all_token_ids.data_ptr(),
+        all_token_ids_i64,
+        static_cast<int64_t>(all_token_ids.stride(0)),
+        ple_qsl.data_ptr<int32_t>(),
+        ngram_ctx.data_ptr<int32_t>(),
+        static_cast<int64_t>(ngram_ctx.stride(0)),
+        multipliers.data_ptr<int64_t>(),
+        sizes.data_ptr<int64_t>(),
+        offsets.data_ptr<int64_t>(),
+        num_tokens,
+        static_cast<int32_t>(num_reqs),
+        static_cast<int32_t>(num_reqs_padded),
+        in_qsl_len,
+        max_num_reqs,
+        ctx_len,
+        static_cast<int32_t>(heads_per_ngram),
+        eos_token_id,
+        dst_ids,
+        g_state.d_ctrl,
+        g_state.d_seq,
+        g_state.d_pending,
+        do_trigger
+    );
+}
+
+void prepare_and_trigger_ple(
+    torch::Tensor input_ids,
+    torch::Tensor in_qsl,
+    torch::Tensor idx_mapping,
+    torch::Tensor num_computed,
+    torch::Tensor all_token_ids,
+    torch::Tensor ple_qsl,
+    torch::Tensor ngram_ctx,
+    torch::Tensor multipliers,
+    torch::Tensor sizes,
+    torch::Tensor offsets,
+    int64_t num_reqs,
+    int64_t num_reqs_padded,
+    int64_t eos_token_id,
+    int64_t heads_per_ngram
+) {
+    launch_prepare_and_trigger_impl(
+        input_ids, in_qsl, idx_mapping, num_computed, all_token_ids,
+        ple_qsl, ngram_ctx, multipliers, sizes, offsets,
+        num_reqs, num_reqs_padded, eos_token_id, heads_per_ngram,
+        g_state.d_ids, true
+    );
+}
+
+void prepare_and_hash_test(
+    torch::Tensor input_ids,
+    torch::Tensor in_qsl,
+    torch::Tensor idx_mapping,
+    torch::Tensor num_computed,
+    torch::Tensor all_token_ids,
+    torch::Tensor ple_qsl,
+    torch::Tensor ngram_ctx,
+    torch::Tensor multipliers,
+    torch::Tensor sizes,
+    torch::Tensor offsets,
+    int64_t num_reqs,
+    int64_t num_reqs_padded,
+    int64_t eos_token_id,
+    int64_t heads_per_ngram,
+    torch::Tensor out_ids
+) {
+    TORCH_CHECK(out_ids.is_cuda() && out_ids.is_contiguous() && out_ids.dtype() == torch::kInt64);
+    TORCH_CHECK(out_ids.numel() >= input_ids.numel() * ngram_ctx.size(1) * heads_per_ngram);
+    launch_prepare_and_trigger_impl(
+        input_ids, in_qsl, idx_mapping, num_computed, all_token_ids,
+        ple_qsl, ngram_ctx, multipliers, sizes, offsets,
+        num_reqs, num_reqs_padded, eos_token_id, heads_per_ngram,
+        out_ids.data_ptr<int64_t>(), false
+    );
+}
+
 void trigger_async_ple(torch::Tensor ids_gpu) {
     TORCH_CHECK(g_state.initialized, "Async PLE not initialized");
     auto ids_c = ids_gpu.contiguous();
@@ -356,6 +639,8 @@ void shutdown_async_ple() {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("init", &init_async_ple, "Initialize zero-sync GPU-triggered async PLE worker");
+    m.def("prepare_and_trigger", &prepare_and_trigger_ple, "Fused 1-kernel PLE query_start_loc + ngram_context + ngram_ids + async worker trigger");
+    m.def("prepare_and_hash_test", &prepare_and_hash_test, "Unit-test entrypoint for fused PLE prepare+hash");
     m.def("trigger", &trigger_async_ple, "Trigger async PLE gather from GPU stream with zero CPU sync");
     m.def("wait_and_copy", &wait_and_copy_ple, "Wait for async PLE completion and copy into staging (CUDA-graph safe)");
     m.def("shutdown", &shutdown_async_ple, "Shutdown async PLE worker");

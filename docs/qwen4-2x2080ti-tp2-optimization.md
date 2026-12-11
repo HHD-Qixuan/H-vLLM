@@ -1,83 +1,102 @@
-# Qwen4-35B-A3B-NVFP4 Dual RTX 2080 Ti 22GB Deep Lossless Optimization Notes
+# hhd_vllm: Dual RTX 2080 Ti 22GB Strictly Lossless Qwen4 Technical Notes
 
 English | [简体中文](qwen4-2x2080ti-tp2-optimization.zh-CN.md)
 
-Built on upstream [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (synced to `v0.3.5-post4`) and [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating `@cghgoe`'s [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292) (`933d945a`). All 8 custom SM75 CUDA extensions compile via `docker/sm75/qwen4/build-sm75.py` with `-O3` and strictly NO `--use_fast_math`, preserving exact IEEE-754 arithmetic and FP32 accumulation. Upstream licenses and attribution are preserved.
+**hhd_vllm** currently validates **`Qwen4-35B-A3B-NVFP4` (with optional `DFlash2` drafting) and the Qwen4 family on `2x RTX 2080 Ti 22GB` (SM75 / NVLink / TP2)**, pushing speed to the physical limit using generalizable, strictly lossless methods without compromising precision or output quality (with planned expansion to RTX 30-series and additional models). Built on upstream [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.5-post4`) and [vLLM](https://github.com/vllm-project/vllm) (`v0.34.0`), integrating `@cghgoe`'s [PR #292](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/292). All 11 native extensions (10 CUDA + 1 C++/OpenMP) compile via `docker/sm75/qwen4/build-sm75.py` with strictly ZERO `--use_fast_math`, preserving exact IEEE-754 arithmetic and FP32 accumulation.
 
 ## 1. Hardware & Comparison Baseline
 
-- Hardware: `2x RTX 2080 Ti 22GB` (SM75, NVLink NV2, TP2, `250 W` power limit locked), `AMD EPYC 7302 16-Core`, `31.17 GiB` RAM.
-- Checkpoints: `RadixArk/Qwen4-35B-A3B-NVFP4` (including 19.1 GiB PLE table) + `RadixArk/Qwen4-35B-A3B-Dflash2`, FP8 KV, DFlash2 `K=7`.
-- Upstream baseline: Unmodified `weicj/vLLM-2080Ti-Definitive v0.3.5-post4` using upstream's `2x2080Ti 4x262K` defaults (`VLLM_SM75_PREFER_HUMMING=1`, `BLNHC`, `MAX_BATCHED_TOKENS=4096`, `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32`) with identical PLE PageCache warming.
-- Latest build (`v0.3.5-post4-opt3`): Immutable overlay built directly on `v0.3.5-post4` via `docker/sm75/Dockerfile.qwen4-tp2-overlay`, using `MOE_BACKEND=marlin` (enabling `sm75_nvfp4_moe_ext`), `NF12 all_dense + HC=1`, `147k` pruned draft head, and all Phase 1/2/3 lossless kernels. Current focus is single-stream decode optimization; dedicated prefill and multi-concurrency optimizations are planned for future iterations.
+- Hardware: `2x RTX 2080 Ti 22GB` (SM75, NVLink NV2, TP2, `250 W` power limit locked, measured HBM peak `598.4 GB/s` per GPU), `AMD EPYC 7302 16-Core`, `31.17 GiB` RAM.
+- Checkpoints: Official unmodified `RadixArk/Qwen4-35B-A3B-NVFP4` (including 19.1 GiB PLE table, no custom on-disk weight format) + `RadixArk/Qwen4-35B-A3B-Dflash2`, FP8 KV, DFlash2 `K=7`.
+- Upstream baseline: Unmodified `weicj/vLLM-2080Ti-Definitive v0.3.5-post4` using upstream `2x2080Ti 4x262K` defaults with identical PLE PageCache warming.
+- Latest build (`v0.3.5-post4-opt4`): Single-layer immutable overlay built via `docker/sm75/Dockerfile.qwen4-tp2-overlay`, using `MOE_BACKEND=marlin`, `NF12 all_dense + HC=1`, `Exact MIPS LMHead`, and all 11 lossless SM75 extensions. Current focus is single-stream decode; dedicated draft, prefill, and multi-concurrency optimizations remain planned.
 
-## 2. Upstream `v0.3.5-post4` vs Latest `v0.3.5-post4-opt3` Benchmarks
+## 2. Upstream `v0.3.5-post4` vs Latest `v0.3.5-post4-opt4` Benchmarks
 
-### 2.1 DFlash2 Speculative Decoding (`T=8`, `K=7`)
+### 2.1 Pure Target Decode without Draft (`T=1`, `SPEC_METHOD=none`)
 
-| Workload | Upstream `v0.3.5-post4` (PP / TG / Step / AL) | Latest `v0.3.5-post4-opt3` (PP / TG / Step / AL) | Decode Gain |
+| Workload | Upstream `v0.3.5-post4` (PP / TG / Latency) | Latest `v0.3.5-post4-opt4` (PP / TG / Latency) | Decode Gain |
 | --- | ---: | ---: | ---: |
-| Synthetic 4K / 128 | `6247.3` / `414.19` / `19.16 ms` / `8.00` | `6537.5` / `635.17` / `12.49 ms` / `8.00` | `+53.4%` |
-| Synthetic 32K / 512 | `5450.5` / `414.08` / `19.28 ms` / `8.00` | `5905.1` / `646.28` / `12.35 ms` / `8.00` | `+56.1%` |
-| Real Coding 4K / 512 | `5550.0` / `226.93` / `19.41 ms` / `4.47` | `5593.1` / `378.77` / `12.85 ms` / `4.91` | `+66.9%` |
-| Real Coding 32K / 512 | `5326.8` / `228.68` / `19.77 ms` / `4.52` | `5755.3` / `351.78` / `12.74 ms` / `4.49` | `+53.8%` |
-| Chinese Tech 4K / 512 | `5759.3` / `144.66` / `19.20 ms` / `2.79` | `5673.3` / `200.93` / `12.59 ms` / `2.55` * | `+38.9%` |
-| Available KV Pool | `6.40 GiB / 841,791 tokens` (`3.21x` @ 262K) | `5.31 GiB / 685,730 tokens` (`2.62x` @ 262K) | `-1.09 GiB` |
+| Short (256 / 512) | `-` / `88.97` / `11.24 ms` | `-` / `179.96` / `5.56 ms` | `+102.3%` |
+| Synthetic 4K / 512 | `6123.6` / `86.59` / `11.55 ms` | `6169.9` / `177.28` / `5.64 ms` | `+104.7%` |
+| Real Coding 4K / 512 | `3064.6` * / `86.09` / `11.62 ms` | `5736.7` / `175.81` / `5.69 ms` | `+104.2%` |
+| Real Coding 32K / 512 | `5239.9` / `85.22` / `11.73 ms` | `5777.2` / `173.72` / `5.76 ms` | `+103.8%` |
+| Chinese Tech 4K / 512 | `5744.1` / `86.06` / `11.62 ms` | `5821.2` / `175.30` / `5.70 ms` | `+103.7%` |
+| Available KV Pool | `7.48 GiB / 1,251,832 tokens` (`4.78x` @ 262K) | `6.47 GiB / 1,082,768 tokens` (`4.13x` @ 262K) | `-1.01 GiB` |
 
-`*` Per-step latency fell from `19.20 ms` to `12.59 ms` (`-34.4%`); natural greedy near-tie branching yielded `AL=2.55` in this run (an identical-kernel run at `AL=2.81` measured `223.98 tok/s` at `12.54 ms/step`).
+`*` Upstream default `MAX_BATCHED_TOKENS=4096` split the 4,119-token coding prompt into 2 chunks plus cold chat-4K Triton JIT.
 
-### 2.2 Pure Target Decode without Draft (`T=1`, `SPEC_METHOD=none`)
+8-sampler matrix (`T=1` no-draft, 256 tok): `T=0` greedy `177.60`, `T=0.7` pure `177.89`, `T=0.7 + min_p=0.05` `176.71`, `T=0.7 + all penalties` `171.33`, `T=0.7 + top_p=0.95 + top_k=20` `163.39`, `T=0.7` unseeded `163.41`, `T=0.7 + presence=1.5 + top_k=20` `163.07`, `T=0.7 + top_p=0.95` `162.85 tok/s`.
 
-| Workload | Upstream `v0.3.5-post4` (PP / TG / Latency) | Latest `v0.3.5-post4-opt3` (PP / TG / Latency) | Decode Gain |
+### 2.2 DFlash2 Speculative Decoding (`T=8`, `K=7`)
+
+| Workload | Upstream `v0.3.5-post4` (PP / TG / Step / AL) | Latest `v0.3.5-post4-opt4` (PP / TG / Step / AL) | Decode Gain |
 | --- | ---: | ---: | ---: |
-| Short (256 / 512) | `-` / `88.97` / `11.24 ms` | `-` / `151.21` / `6.61 ms` | `+70.0%` |
-| Synthetic 4K / 512 | `6123.6` / `86.59` / `11.55 ms` | `6474.9` / `148.49` / `6.73 ms` | `+71.5%` |
-| Real Coding 4K / 512 | `3064.6` ** / `86.09` / `11.62 ms` | `5445.2` / `147.04` / `6.80 ms` | `+70.8%` |
-| Real Coding 32K / 512 | `5239.9` / `85.22` / `11.73 ms` | `5698.3` / `145.82` / `6.86 ms` | `+71.1%` |
-| Chinese Tech 4K / 512 | `5744.1` / `86.06` / `11.62 ms` | `5479.1` / `146.70` / `6.82 ms` | `+70.5%` |
-| Available KV Pool | `7.48 GiB / 1,251,832 tokens` (`4.78x` @ 262K) | `6.46 GiB / 1,080,869 tokens` (`4.12x` @ 262K) | `-1.02 GiB` |
+| Synthetic 4K / 128 | `6247.3` / `414.19` / `19.16 ms` / `8.00` | `6229.6` / `662.55` / `11.98 ms` / `8.00` | `+60.0%` |
+| Synthetic 32K / 512 | `5450.5` / `414.08` / `19.28 ms` / `8.00` | `5944.7` / `671.08` / `11.90 ms` / `8.00` | `+62.1%` |
+| Real Coding 4K / 512 | `5550.0` / `226.93` / `19.41 ms` / `4.47` | `5553.2` / `383.27` / `12.35 ms` / `4.80` | `+68.9%` |
+| Real Coding 32K / 512 | `5326.8` / `228.68` / `19.77 ms` / `4.52` | `5835.5` / `365.18` / `12.27 ms` / `4.52` | `+59.7%` |
+| Chinese Tech 4K / 512 | `5759.3` / `144.66` / `19.20 ms` / `2.79` | `5617.5` / `219.72` / `12.11 ms` / `2.67` | `+51.9%` |
+| Available KV Pool | `6.40 GiB / 841,791 tokens` (`3.21x` @ 262K) | `5.32 GiB / 687,328 tokens` (`2.62x` @ 262K) | `-1.08 GiB` |
 
-`**` Upstream's default `MAX_BATCHED_TOKENS=4096` split the 4,119-token coding prompt into 2 chunks plus cold chat-4K Triton JIT.
+### 2.3 20-Prompt No-Prefix-Cache KL Audit
 
-### 2.3 KL Audit & Functional Acceptance (Directly vs Upstream `v0.3.5-post4`)
+With `ENABLE_PREFIX_CACHING=0` across 20 prompts (11 short `M<=32` + 9 long `M>64`, spanning English/Chinese/coding/math), top-20 logprob KL divergence:
 
-| Comparison Pair | `kl_en` (match / `step0_kl` / prefix `mean_kl`) | `kl_code` (match / `step0_kl` / `mean_kl`) | `kl_zh` (match / `step0_kl` / `mean_kl`) |
-| --- | --- | --- | --- |
-| Latest `T=8` vs Upstream `v0.3.5-post4 T=8` | `6/16` / `1.66e-2` / `6.44e-3` | `16/16` / `1.13e-6` / `1.45e-4` | `16/16` / `4.58e-3` / `3.34e-3` |
-| Latest `T=1` vs Upstream `v0.3.5-post4 T=1` | `6/16` / `6.35e-3` / `6.84e-3` | `16/16` / `7.07e-7` / `4.75e-5` | `16/16` / `1.49e-2` / `4.53e-3` |
-| Latest `T=8` vs Latest `T=1` (speculative equiv) | `7/16` / `0.00e+0` / `8.11e-4` | `16/16` / `1.59e-6` / `3.36e-4` | `16/16` / `0.00e+0` / `1.10e-4` |
-| Upstream `T=8` vs Upstream `T=1` (reference) | `7/16` / `2.23e-3` / `4.74e-3` | `16/16` / `3.23e-7` / `2.71e-4` | `16/16` / `5.12e-3` / `1.97e-3` |
+| Comparison Pair | Decode Median KL | All-Step Median KL | All-Step Mean KL | Top-1 Agreement | Exact 16-Tok Prompts |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Upstream `C=1` self-repeat (run 2 vs run 1) | `2.46e-4` | `2.70e-4` | `6.62e-3` | `97.76%` (`262/268`) | `14/20` |
+| Upstream `B=2` vs `C=1` | `1.00e-3` | `1.07e-3` | `8.74e-3` | `97.32%` (`254/261`) | `13/20` |
+| Latest `C=1` self-repeat | `4.36e-5` | `4.13e-5` | `4.76e-3` | `98.55%` (`271/275`) | `16/20` |
+| Latest `C=1` vs Upstream `C=1` | `6.83e-4` | `7.96e-4` | `9.76e-3` | `98.21%` (`274/279`) | `15/20` |
 
-Functional acceptance on immutable `v0.3.5-post4-opt3`:
-- Thinking mode (`enable_thinking=True`, `reasoning-parser qwen4`): PASS (`reasoning_chars=106`, exact answer `86.25`).
-- Tool calling (`tool-call-parser qwen4`): PASS (`query_gpu_telemetry({"host": "gpu-node-02", "device_index": 2})`).
-- True >64K needle-in-a-haystack (`66,752` prompt tokens): PASS (`TITAN-9472-COBALT` in `12.29 s`, ~`5431.8 tok/s` end-to-end).
+Root cause: unmodified upstream Marlin NVFP4 MoE split-K FP16 atomics exhibit inherent 1-ULP accumulation nondeterminism, which by itself triggers `1e-2` to `5e-1` routing-boundary flips across 40 layers x 256 experts (top-8). Latest vs upstream median KL stays below upstream's own `B=2` jitter, with `kl_code` (`step0_kl=1.96e-6`) and `kl_zh` both matching 16/16 exact.
 
-### 2.4 Steady-State CUPTI Profile (`v0.3.5-post4-opt3`)
+### 2.4 Public Frontier Benchmark — SuperGPQA Paired Eval (All 13 Disciplines)
 
-- `T=1` no-draft: `6.61 ms/tok` end-to-end vs `6.559 ms` GPU active time — host/Python overhead is only **`0.05 ms` (0.8%)**.
-- `T=8` DFlash2: `12.35–12.49 ms/step` end-to-end vs `12.35–12.45 ms` GPU span — host overhead is **`~0.14 ms` (1.1%)**; 30-layer GDN takes `0.544 ms` (98% HBM ceiling) and `lm_head` hits 93% of physical ceiling.
+Stratified sample of 130 questions from `m-a-p/SuperGPQA` (10 per each of all 13 graduate disciplines, deterministic `seed=2026`, 10-way MCQ), run identically at `C=1` no-draft (`max_tokens=2048`) on unmodified upstream `v0.3.5-post4` vs latest `v0.3.5-post4-opt4`:
 
-## 3. Core Lossless Optimizations (Phases 1 + 2 + 3)
+| Eval Group | Sampler | N | Upstream Score / Wall | Latest Score / Wall | Diff | Per-Item Agree | UpOnly / ClOnly | McNemar p |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `supergpqa` | `T=0.0` greedy (`C=1`) | 130 | `70/130` (`53.85%`) / `408.1 s` | `77/130` (`59.23%`) / `238.0 s` | `+5.38%` | `85.4%` | `6 / 13` | `0.1671` |
+| `supergpqa_samp` | `T=0.6, top_p=0.95, top_k=20, min_p=0.05, pres=0.5, seed=42` | 130 | `72/130` (`55.38%`) / `439.3 s` | `71/130` (`54.62%`) / `199.1 s` | `-0.77%` | `83.8%` | `11 / 10` | `1.0000` |
+| Combined | Greedy + Filtered | 260 | `142/260` (`54.62%`) / `847.4 s` | `148/260` (`56.92%`) / `437.1 s` | `+2.31%` | `84.6%` | `17 / 23` | `0.4296` |
 
-1. **TP2 Pipelined-Overlap NF12 HyperConnection (`nf12_sm75.cu`, `sm75_ipc_ops.cu`, `hyperconnection.py`, `model.py`)**: Splits 80-layer HC projections (`up_warps=4`) and overlaps TP2 P2P exchange via in-band `-0.0` NVLink IPC (0-ULP, toggleable via `VLLM_SM75_HC_TP2=0`).
-2. **Zero-Spill Native SM75 CUDA GDN Decode + Fused Gated RMSNorm (`sm75_gdn_decode.cu`, `qwen_gdn_linear_attn.py`)**: Lean Turing recurrent linear-attention kernel (`cfg=2` = `2x4=8 CS`, zero register spills, `lane==0` scalar gating, hoisted SMEM atomics, strided hybrid KV `ssm_state.stride(1)==16384` support, FP16/FP32 `norm_w`), fusing Gated RMSNorm at `T=1` and using parallel RMSNorm at `T>1` (toggleable via `VLLM_SM75_GDN_CUDA=0`).
-3. **Native SM75 NVFP4 MoE + Multi-Stream Shared/MoE Overlap + Single-Stream Router Fusion (`sm75_nvfp4_moe.cu`, `nf12_sm75.cu`, `marlin_moe.py`, `moe_runner.py`, `qwen2_moe.py`)**:
-   - In-place `mma.sync.aligned.m16n8k8` over Marlin-repacked NVFP4 weights and `S0E5M3` scales (`2.24x` over Marlin at `M=1`, `1.28x` at `M=8`, zero extra weight VRAM);
-   - Single-stream `M=1` fused `nf12_router_shared_gate_up_m1` (0-ULP, `-0.174 ms/40L`);
-   - `M=2..4` 1-barrier SMEM Router `nf12_router_topk_softmax_1bar_256_k8`;
-   - `2 <= M <= 8` multi-stream Shared+MoE overlap, inline router grouping, and fused residual add in the MoE epilogue (`M=1` stays single-stream to avoid event sync latency).
-4. **0-ULP `FP16-NF12` Weight Compression + Coalesced Prefill Decoder (`nf12_sm75.cu`, `nf12_linear.py`)**: Bit-exact fixed 12-bit super-atoms + compact escape table (`0.43%–1.82%` escapes, `75.4%–76.8%` size, 100% bit-exact reversible), branchless register decode straight into `M=1` GEMV and `mma.sync.m16n8k8` (`711 GB/s` effective FP16 bandwidth on `lm_head`, exceeding 2080 Ti's `616 GB/s` physical peak), per-stream `_NF12_SCRATCH` isolation, and 4-warp coalesced 128B `uint4` SMEM prefill decoder (`446.3 GB/s`).
-5. **Fused `qsa_prepare`, SM75 `num_splits=16` Tuning & Padding-Only Zeroing (`qsa_prepare.py`, `qsa.py`, `ops/qsa.py`, `qsa_indexer.py`)**: Exact IEEE-754 RNE software FP32->FP8 E4M3FN (`0 / 65,536` mismatches) collapsing 150+ launches into 10 Triton kernels; `num_splits=16` for `3 <= base_programs <= 24` (4x lower FP32 partial HBM traffic, `-0.093 ms/10L` at `T=8`) and conditional `output[num_tokens:].zero_()`.
-6. **TP2 NVLink IPC Fused Comm Suite + Zero-Sync Async PLE (`sm75_ipc_ops.cu`, `sm75_async_ple.cu`, `ple_mmap_gather.cpp`)**: Single-kernel NVLink IPC fused `AllReduce + HC Combine + GroupedGemmaRMSNorm`, direct P2P 2D AllGather, 1-kernel TP2 `topk1`, 1-kernel DFlash2 scale-sync (`2.58 us/call`); GPU-enqueued pinned-memory PLE ring buffer with 262,144-slot lock-free cache and multi-miss prefetch for 32 GiB hosts.
-7. **SM75 Fused FP16 HC v3, GDN Strided Zero-Copy & 2-Kernel Greedy Rejection (`sm75_hc.cu`, `sm75_moe_ops.cu`, `fused_sigmoid_gating.py`, `rejection_sampler.py`)**: FP32-accumulated HC v3, zero-copy GDN eliminating 60 copy launches, `is_padding`-aware deterministic MoE `topk+align`, 2-kernel greedy rejection, and PR #292 WMMA QSA decode in CUDA graphs.
+Disclosure: Latest hit the 2048-token cap on 1 question per group (`supergpqa_ad740802c82c` Science still correct; `supergpqa_dc93ec82511d` Economics wrong), while upstream had 0 truncations.
 
-## 4. Reverted or Disabled Ablations
+Functional acceptance: Multimodal PNG PASS (`0.24 s`, `red and blue`), Thinking (`reasoning-parser qwen4`) PASS, Tool Calling (`tool-call-parser qwen4`) PASS, true >64K needle (`66,752` prompt tokens) PASS (`12.34 s` no-draft / `12.10 s` DFlash2).
 
-- **Track 3 Aggressive Double-Buffered `sm75_nvfp4_moe` Variant**: Exceeded Turing register sweet spot and regressed decode latency; reverted cleanly.
-- **`nf12_hc_up_gate_mix_mma_k256_fast`**: Slower than the original 4-warp HC MMA kernel; reverted.
-- **Prefill `N/2` 2-Stream Overlap (`nf12_linear.py`)**: Added 160 CUDA events and 80 cuBLAS splits, hurting `dflash2` prefill by `50–200 tok/s`; reverted in favor of the single-shot coalesced 128B `uint4` SMEM decode kernel.
-- **GPU Suffix Skip Mode (`skip`)**: Requires `.item()` host sync and breaks CUDA Graph capture on SM75 (`+1.30 ms/step`); reverted. Zero-sync `blend` mode remains opt-in (`VLLM_SM75_HYBRID_SUFFIX_MODE=blend`, default `off`).
-- **`SPEC_TOKENS=5 / 9 / 11`**: `K=5` hurts single-stream workloads; `K=9 / 11` exceeds `DFlash2 block_size=8`. Kept default `K=7`.
-- **ZipServ Variable-Length Bitstream vs NF12**: Saves only ~`0.75 bit/weight` theoretically while adding shared-memory prefix sums and branching unsuitable for SM75 register-to-MMA feeding.
-- **Earlier Reverts**: `engram cpu_offload=true`, `GDN_WARPS=4/2`, `VLLM_MARLIN_USE_ATOMIC_ADD=1`, `KV_CACHE_LAYOUT=BLNHC`, `DRAFT_ATTN_BACKEND=FLASHINFER`, `MAX_BATCHED_TOKENS=16384`.
+### 2.5 Steady-State CUPTI Profile (`v0.3.5-post4-opt4`, Pure `T=1` No-Draft)
+
+Per-step GPU kernel launches dropped from `584` to **`378`** (`-35.3%`); total GPU kernel time is **`5.513 ms`** vs **`5.56 ms`** unprofiled wall clock (exposed Python/host gap `< 0.10 ms`):
+
+| Module | Calls / Step | Time (ms) | Notes |
+| --- | ---: | ---: | --- |
+| NF12 Dense Trunk GEMV (81L) | 81 | `2.198` | 0-ULP 12.18 b/w, ~455 GB/s effective |
+| Single-Kernel Fused HC-TP2 + NVLink IPC | 82 | `1.110` | 68-CTA 8-warp 3-in-1 + dedicated 5 KB IPC slot |
+| Single-Kernel Fused NVFP4 MoE + SharedDown | 40 | `0.948` | 288-CTA x 8-warp + 16B `uint4` NVLink prepush |
+| Router + SharedGateUp | 40 | `0.397` | Single-kernel 0-ULP fused router + shared gate/up |
+| Exact MIPS LMHead | 8 | `0.283` | 4-bit INT8 Tensor Core pruning + boundary-bucket sampler |
+| GDN 30L (fused `conv1d` + `GatedRMSNorm`) | 30 | `0.270` | Zero-spill native SM75 CUDA recurrent kernel |
+| QSA 10L (incl. exact Top-512 fusion) | 52 | `0.213` | WMMA decode + fused exact Top-512 indexer |
+| Other (Norm/RoPE/5-in-1 PLE prep) | 45 | `0.094` | 5-in-1 PLE prep `112.3 us -> 5.5 us` |
+
+## 3. Core Lossless Optimizations (11 Zero-`--use_fast_math` Native Extensions)
+
+1. **Zero-Sync General Exact `lm_head` Sampler (`sm75_exact_lmhead.cu`, `sm75_exact_lmhead.py`, `model_runner.py`)**: Uses 4-bit row metadata and SM75 INT8 Tensor Core (`mma.sync.aligned.m8n8k16`) Cauchy-Schwarz upper bounds for lossless vocabulary pruning (greedy, `T>0` Gumbel-Max, `min_p>0`), paired with 4-row NF12 + 68-CTA 256-bin parallel boundary-bucket exact sampling (`top_k`, `top_p`, non-increasing penalties); `0/212` offline 2-GPU mismatches.
+2. **Single-Kernel 68-CTA 8-Warp Fused `M=1` HC-TP2 (`sm75_hc_fused.cu`, `sm75_ipc_ops.cu`, `hyperconnection.py`)**: Merges `Combine+RMSNorm + HC_Down + HC_Up` into 1 kernel with dedicated 5 KB IPC slots, no `__threadfence`, and 16B `uint4` NVLink writes (`0-ULP`, `REG:62 STACK:0`, `-0.31 ms/tok`).
+3. **Single-Kernel Fused `M=1` NVFP4 MoE + SharedDown + 16B Prepush (`sm75_nvfp4_moe.cu`, `moe_runner.py`)**: 288-CTA x 8-warp single kernel consuming Marlin NVFP4 weights in-place while fusing `SharedDown` and NVLink prepush, eliminating 40 launches/step (`M=2..8` retains multi-stream Shared+MoE overlap).
+4. **0-ULP Bit-Exact `FP16-NF12` Weight Compression (`nf12_sm75.cu`, `nf12_linear.py`)**: Online load-time compression of official FP16 dense layers into fixed 12-bit super-atoms + compact escape table (`0.43%–1.82%` escapes, 100% bit-exact reversible), branchless register decode straight into GEMV and `mma.sync.m16n8k8`, plus a 128B `uint4` coalesced prefill decoder.
+5. **Fused GDN+Conv1d, Exact QSA Top-512 & 5-in-1 PLE Prep (`sm75_gdn_decode.cu`, `sm75_qsa_topk.cu`, `sm75_async_ple.cu`, `ple_mmap_gather.cpp`)**: Fuses `causal_conv1d_update` into GDN decode (-30 launches/step); adds exact QSA Top-512 fusion (`sm75_qsa_topk_ext`); fuses 5 non-graph PLE prep steps into 1 `prepare_and_trigger` kernel (`200/200` bit-exact, `112.3 -> 5.5 us`); removes 2 dead extensions (`sm75_hc_v3_ext`, `sm75_router_gemm_ext`), removes legacy `--use_fast_math` on `qwen4_sm75_qsa_indexer`, and restores upstream NVFP4 KV support in `qsa.py`.
+
+## 4. Reverted or Falsified Ablations
+
+- **Sub-12-bit Weight Compression (`NF11-ideal` / `NF11-exact`)**: Breaks byte/4-byte alignment and `uint4` stride; real Qwen4 effective bandwidth dropped from `502.8` to `390.7–436.6 GB/s` (`+46.6` to `+236.5 us` slower); reverted.
+- **NF12 16-Row Super-Atom GEMV (`simt16_w2` / `mma16_w4`)**: Faster on synthetic 0%-escape weights but regressed `+0.03 ms` end-to-end under real ~2% escape rates due to warp divergence; reverted.
+- **GDN 1-Wave 64-CTA (`RPW=8, NW=4`) & QSA `M=1` `splits=16`**: GDN climbed to 86 regs with no net gain; lowering QSA `splits` regressed long-context decode by `+0.102 ms`; both reverted.
+- **GPU Suffix Drafting (`speculator.py`)**: `skip` broke CUDA Graph (`+1.30 ms/step`) and `blend` remained unused; `speculator.py` restored to 0-byte diff vs upstream.
+- **Prefill `N/2` 2-Stream Overlap, ZipServ Variable-Length Bitstream, and Earlier Reverts**: `engram cpu_offload=true` (31 GiB RAM lockup), `VLLM_MARLIN_USE_ATOMIC_ADD=1`, `DRAFT_ATTN_BACKEND=FLASHINFER`, `MAX_BATCHED_TOKENS=16384`.
+
+## 5. Academic Papers & Upstream Citations
+
+See the complete upstream acknowledgments, open-source components, and arXiv paper references in [README.en.md](../README.en.md) (including vLLM `2309.06180`, FlashInfer `2501.01005`, MARLIN `2408.11743`, DFloat11 `2504.11651`, NeuZip `2410.20650`, ZipServ `2603.17435`, Speculative Decoding `2211.17192`, DFlash `2602.06036`, Gated Delta Networks `2412.06464`, Hyper-Connections `2409.19606`, A\* Sampling `1411.0030`, Min-p Sampling `2407.01082`, and SuperGPQA `2502.14739`).

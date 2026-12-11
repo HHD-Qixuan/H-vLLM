@@ -29,6 +29,7 @@ constexpr int kNumAgSlots = 2;
 constexpr int kAgGridCtas = 68;
 constexpr int kNumTopkSlots = 4;
 constexpr int kNumHcLrSlots = 4;
+constexpr int kNumPrepushSlots = 4;
 constexpr int kMaxHcTokens = 32;
 constexpr int kHcHalfRank = 128;
 constexpr int kHcHalfHidden = 1024;
@@ -43,6 +44,11 @@ struct IpcLayout {
     size_t scale_data_off;   // [2][64] uint32 (zero-initialized for in-band 0u sentinel)
     size_t hc_lr_data_off;   // [4][32 * 128] half (zero-initialized for in-band -0.0 polling)
     size_t hc_out_data_off;  // [2][32 * 1024] half (zero-initialized for in-band -0.0 polling)
+    size_t prepush_data_off; // [4][2048] half (zero-initialized for Track C1 M=1 epilogue prepush)
+    size_t m1_hc_lr_off;     // [4][16] uint4 (1 KB dedicated M=1 fused HC lowrank IPC)
+    size_t m1_hc_out_off;    // [2][128] uint4 (4 KB dedicated M=1 fused HC out IPC)
+    size_t lmh_cand_off;     // [2][4096] uint64 (64 KB Track 6 universal exact lm_head cand IPC)
+    size_t lmh_hdr_off;      // [2][8] uint32 (64 B aligned to 256 B header + bisection sync)
     size_t total_bytes;
 };
 
@@ -69,6 +75,16 @@ IpcLayout make_layout(size_t max_ag_bytes) {
     off += align256(static_cast<size_t>(kNumHcLrSlots) * kMaxHcTokens * kHcHalfRank * sizeof(half));
     l.hc_out_data_off = off;
     off += align256(static_cast<size_t>(kNumSmallEpochs) * kMaxHcTokens * kHcHalfHidden * sizeof(half));
+    l.prepush_data_off = off;
+    off += align256(static_cast<size_t>(kNumPrepushSlots) * kHiddenDim * sizeof(half));
+    l.m1_hc_lr_off = off;
+    off += align256(4ULL * 16ULL * sizeof(uint4));
+    l.m1_hc_out_off = off;
+    off += align256(2ULL * 128ULL * sizeof(uint4));
+    l.lmh_cand_off = off;
+    off += align256(2ULL * 4096ULL * sizeof(uint64_t));
+    l.lmh_hdr_off = off;
+    off += align256(2ULL * 8ULL * sizeof(uint32_t));
     l.total_bytes = off;
     return l;
 }
@@ -96,6 +112,10 @@ struct IpcState {
     uint32_t* d_scale_epoch = nullptr;
     uint32_t* d_hc_down_seq = nullptr;
     uint32_t* d_hc_up_seq = nullptr;
+    uint32_t* d_prepush_seq = nullptr;
+    uint32_t* d_m1_hc_seq = nullptr;
+    uint32_t* d_m1_hc_sync = nullptr;
+    uint32_t* d_lmh_seq = nullptr;
 
     void cleanup() {
         if (peer_opened && peer_base != nullptr) {
@@ -114,6 +134,10 @@ struct IpcState {
         if (d_scale_epoch != nullptr) { cudaFree(d_scale_epoch); d_scale_epoch = nullptr; }
         if (d_hc_down_seq != nullptr) { cudaFree(d_hc_down_seq); d_hc_down_seq = nullptr; }
         if (d_hc_up_seq != nullptr) { cudaFree(d_hc_up_seq); d_hc_up_seq = nullptr; }
+        if (d_prepush_seq != nullptr) { cudaFree(d_prepush_seq); d_prepush_seq = nullptr; }
+        if (d_m1_hc_seq != nullptr) { cudaFree(d_m1_hc_seq); d_m1_hc_seq = nullptr; }
+        if (d_m1_hc_sync != nullptr) { cudaFree(d_m1_hc_sync); d_m1_hc_sync = nullptr; }
+        if (d_lmh_seq != nullptr) { cudaFree(d_lmh_seq); d_lmh_seq = nullptr; }
     }
 
     ~IpcState() { cleanup(); }
@@ -202,7 +226,7 @@ __device__ __forceinline__ void st_wt_u4(uint4* ptr, uint4 v) {
 // Grid:  M CTAs (1 CTA per token row), Block: 256 threads (1 uint4 = 8 halfs/thread)
 // Uses FlashInfer-style in-band -0.0 sentinel: ZERO fences, ZERO atomics, ZERO cross-CTA sync.
 // -----------------------------------------------------------------------------
-template <bool HAS_INJ, bool DO_NORM>
+template <bool HAS_INJ, bool DO_NORM, bool PREPUSHED = false>
 __global__ void __launch_bounds__(256) ipc_allreduce_hc_kernel(
     const half* __restrict__ x_local,       // [M, 2048]
     const half* __restrict__ residual,      // [M, 4 * 2048]
@@ -210,21 +234,24 @@ __global__ void __launch_bounds__(256) ipc_allreduce_hc_kernel(
     const half* __restrict__ norm_weight,   // [4 * 2048] or nullptr
     half* __restrict__ out_residual,        // [M, 4 * 2048]
     half* __restrict__ out_norm,            // [M, 4 * 2048] or nullptr
-    uint4* __restrict__ peer_small_u4,      // [2][64 * 256]
-    uint4* __restrict__ local_small_u4,     // [2][64 * 256]
-    uint32_t* __restrict__ d_row_epoch,     // [64]
+    uint4* __restrict__ peer_small_u4,      // [2][64 * 256] (unused when PREPUSHED)
+    uint4* __restrict__ local_small_u4,     // [2][64 * 256] or [4][256] when PREPUSHED
+    uint32_t* __restrict__ d_row_epoch,     // [64] or [1] seq when PREPUSHED
     float eps
 ) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    const uint32_t epoch = d_row_epoch[row];
-    const size_t slot_u4_idx = static_cast<size_t>(epoch) * (kMaxSmallTokens * 256) +
-                               static_cast<size_t>(row) * 256 + tid;
+    const uint32_t epoch = PREPUSHED ? d_row_epoch[0] : d_row_epoch[row];
+    const size_t slot_u4_idx = PREPUSHED
+        ? (static_cast<size_t>(epoch & (kNumPrepushSlots - 1)) * 256 + tid)
+        : (static_cast<size_t>(epoch) * (kMaxSmallTokens * 256) + static_cast<size_t>(row) * 256 + tid);
 
-    // 1. Immediately push this thread's uint4 of x_local[row] to peer over NVLink P2P.
+    // 1. Load x_local; push to peer over NVLink ONLY when not already prepushed by GEMV epilogue!
     const uint4* x_local_u4 = reinterpret_cast<const uint4*>(x_local);
     const uint4 xl_u4 = x_local_u4[static_cast<size_t>(row) * 256 + tid];
-    store_u4_volatile(peer_small_u4, slot_u4_idx, clear_pos_zero_u4_16(xl_u4));
+    if constexpr (!PREPUSHED) {
+        store_u4_volatile(peer_small_u4, slot_u4_idx, clear_pos_zero_u4_16(xl_u4));
+    }
 
     // 2. Overlap local HBM loads of residual[row, 0..3] and injection logits while NVLink write travels.
     const uint4* res_u4_ptr = reinterpret_cast<const uint4*>(residual);
@@ -325,7 +352,11 @@ __global__ void __launch_bounds__(256) ipc_allreduce_hc_kernel(
                 s_rrms[s] = rsqrtf(v * (1.0f / static_cast<float>(kHiddenDim)) + eps);
             }
             if (lane_id == 0) {
-                d_row_epoch[row] = epoch ^ 1U;
+                if constexpr (PREPUSHED) {
+                    d_row_epoch[0] = epoch + 1U;
+                } else {
+                    d_row_epoch[row] = epoch ^ 1U;
+                }
             }
         }
         __syncthreads();
@@ -356,7 +387,11 @@ __global__ void __launch_bounds__(256) ipc_allreduce_hc_kernel(
     } else {
         __syncthreads();
         if (tid == 0) {
-            d_row_epoch[row] = epoch ^ 1U;
+            if constexpr (PREPUSHED) {
+                d_row_epoch[0] = epoch + 1U;
+            } else {
+                d_row_epoch[row] = epoch ^ 1U;
+            }
         }
     }
 }
@@ -432,8 +467,9 @@ struct alignas(16) Top1Entry {
     uint32_t pad;
 };
 
+template <bool IS_FP32>
 __global__ void __launch_bounds__(64) ipc_tp2_topk1_reduce_kernel(
-    const half* __restrict__ local_val,
+    const void* __restrict__ local_val,
     const int64_t* __restrict__ local_id,
     float* __restrict__ out_val,
     int64_t* __restrict__ out_id,
@@ -454,7 +490,11 @@ __global__ void __launch_bounds__(64) ipc_tp2_topk1_reduce_kernel(
     Top1Entry my_entry{};
     if (tid < M) {
         my_entry.id = local_id[tid];
-        my_entry.val = __half2float(local_val[tid]);
+        if constexpr (IS_FP32) {
+            my_entry.val = reinterpret_cast<const float*>(local_val)[tid];
+        } else {
+            my_entry.val = __half2float(reinterpret_cast<const half*>(local_val)[tid]);
+        }
         my_entry.pad = 0U;
         uint4* dst4 = reinterpret_cast<uint4*>(peer_buf + slot * 64 + tid);
         uint4 raw;
@@ -606,6 +646,18 @@ py::bytes alloc_workspace(int rank, int local_dev, int64_t max_ag_bytes) {
     TORCH_CHECK(cudaMalloc(&g_ipc.d_hc_up_seq, kHcUpCtas * sizeof(uint32_t)) == cudaSuccess);
     TORCH_CHECK(cudaMemset(g_ipc.d_hc_up_seq, 0, kHcUpCtas * sizeof(uint32_t)) == cudaSuccess);
 
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_prepush_seq, sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMemset(g_ipc.d_prepush_seq, 0, sizeof(uint32_t)) == cudaSuccess);
+
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_m1_hc_seq, 68 * sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMemset(g_ipc.d_m1_hc_seq, 0, 68 * sizeof(uint32_t)) == cudaSuccess);
+
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_m1_hc_sync, 4 * sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMemset(g_ipc.d_m1_hc_sync, 0, 4 * sizeof(uint32_t)) == cudaSuccess);
+
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_lmh_seq, sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMemcpy(g_ipc.d_lmh_seq, &one, sizeof(uint32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
     cudaIpcMemHandle_t handle{};
     TORCH_CHECK(cudaIpcGetMemHandle(&handle, g_ipc.local_base) == cudaSuccess);
     g_ipc.allocated = true;
@@ -651,6 +703,123 @@ std::tuple<int64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t> 
         reinterpret_cast<uint64_t>(g_ipc.d_hc_down_seq),
         reinterpret_cast<uint64_t>(g_ipc.d_hc_up_seq),
     };
+}
+
+std::tuple<uint64_t, uint64_t, uint64_t> get_prepush_ptrs() {
+    TORCH_CHECK(g_ipc.peer_opened, "sm75_ipc_ops peer not initialized");
+    return {
+        reinterpret_cast<uint64_t>(g_ipc.peer_base + g_ipc.layout.prepush_data_off),
+        reinterpret_cast<uint64_t>(g_ipc.local_base + g_ipc.layout.prepush_data_off),
+        reinterpret_cast<uint64_t>(g_ipc.d_prepush_seq),
+    };
+}
+
+std::tuple<int64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t> get_m1_hc_ptrs() {
+    TORCH_CHECK(g_ipc.peer_opened, "sm75_ipc_ops peer not initialized");
+    return {
+        static_cast<int64_t>(g_ipc.rank),
+        reinterpret_cast<uint64_t>(g_ipc.peer_base + g_ipc.layout.m1_hc_lr_off),
+        reinterpret_cast<uint64_t>(g_ipc.local_base + g_ipc.layout.m1_hc_lr_off),
+        reinterpret_cast<uint64_t>(g_ipc.peer_base + g_ipc.layout.m1_hc_out_off),
+        reinterpret_cast<uint64_t>(g_ipc.local_base + g_ipc.layout.m1_hc_out_off),
+        reinterpret_cast<uint64_t>(g_ipc.local_base + g_ipc.layout.prepush_data_off),
+        reinterpret_cast<uint64_t>(g_ipc.d_prepush_seq),
+        reinterpret_cast<uint64_t>(g_ipc.d_m1_hc_seq),
+        reinterpret_cast<uint64_t>(g_ipc.d_m1_hc_sync),
+    };
+}
+
+std::tuple<int64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t> get_lmh_cand_ptrs() {
+    TORCH_CHECK(g_ipc.peer_opened, "sm75_ipc_ops peer not initialized");
+    return {
+        static_cast<int64_t>(g_ipc.rank),
+        reinterpret_cast<uint64_t>(g_ipc.peer_base + g_ipc.layout.lmh_cand_off),
+        reinterpret_cast<uint64_t>(g_ipc.local_base + g_ipc.layout.lmh_cand_off),
+        reinterpret_cast<uint64_t>(g_ipc.peer_base + g_ipc.layout.lmh_hdr_off),
+        reinterpret_cast<uint64_t>(g_ipc.local_base + g_ipc.layout.lmh_hdr_off),
+        reinterpret_cast<uint64_t>(g_ipc.d_lmh_seq),
+    };
+}
+
+std::tuple<torch::Tensor, torch::Tensor> ipc_allreduce_hc_combine_norm_prepushed(
+    torch::Tensor x_local,
+    torch::Tensor residual,
+    c10::optional<torch::Tensor> inj_logits_opt,
+    torch::Tensor norm_weight,
+    double eps
+) {
+    TORCH_CHECK(g_ipc.peer_opened, "sm75_ipc_ops peer not initialized");
+    TORCH_CHECK(x_local.size(0) == 1 && x_local.size(1) == kHiddenDim);
+    TORCH_CHECK(residual.size(0) == 1 && residual.size(1) == kHcCount * kHiddenDim);
+
+    const half* inj_ptr = nullptr;
+    if (inj_logits_opt.has_value() && inj_logits_opt->defined()) {
+        inj_ptr = reinterpret_cast<const half*>(inj_logits_opt->data_ptr<at::Half>());
+    }
+    auto out_res = torch::empty_like(residual);
+    auto out_y = torch::empty_like(residual);
+    auto* local_pp_u4 = reinterpret_cast<uint4*>(g_ipc.local_base + g_ipc.layout.prepush_data_off);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+    if (inj_ptr != nullptr) {
+        ipc_allreduce_hc_kernel<true, true, true><<<1, 256, 0, stream>>>(
+            reinterpret_cast<const half*>(x_local.data_ptr<at::Half>()),
+            reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
+            inj_ptr,
+            reinterpret_cast<const half*>(norm_weight.data_ptr<at::Half>()),
+            reinterpret_cast<half*>(out_res.data_ptr<at::Half>()),
+            reinterpret_cast<half*>(out_y.data_ptr<at::Half>()),
+            nullptr, local_pp_u4, g_ipc.d_prepush_seq, static_cast<float>(eps)
+        );
+    } else {
+        ipc_allreduce_hc_kernel<false, true, true><<<1, 256, 0, stream>>>(
+            reinterpret_cast<const half*>(x_local.data_ptr<at::Half>()),
+            reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
+            nullptr,
+            reinterpret_cast<const half*>(norm_weight.data_ptr<at::Half>()),
+            reinterpret_cast<half*>(out_res.data_ptr<at::Half>()),
+            reinterpret_cast<half*>(out_y.data_ptr<at::Half>()),
+            nullptr, local_pp_u4, g_ipc.d_prepush_seq, static_cast<float>(eps)
+        );
+    }
+    return {out_res, out_y};
+}
+
+torch::Tensor ipc_allreduce_hc_combine_prepushed(
+    torch::Tensor x_local,
+    torch::Tensor residual,
+    c10::optional<torch::Tensor> inj_logits_opt
+) {
+    TORCH_CHECK(g_ipc.peer_opened, "sm75_ipc_ops peer not initialized");
+    TORCH_CHECK(x_local.size(0) == 1 && x_local.size(1) == kHiddenDim);
+    const half* inj_ptr = nullptr;
+    if (inj_logits_opt.has_value() && inj_logits_opt->defined()) {
+        inj_ptr = reinterpret_cast<const half*>(inj_logits_opt->data_ptr<at::Half>());
+    }
+    auto out_res = torch::empty_like(residual);
+    auto* local_pp_u4 = reinterpret_cast<uint4*>(g_ipc.local_base + g_ipc.layout.prepush_data_off);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+    if (inj_ptr != nullptr) {
+        ipc_allreduce_hc_kernel<true, false, true><<<1, 256, 0, stream>>>(
+            reinterpret_cast<const half*>(x_local.data_ptr<at::Half>()),
+            reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
+            inj_ptr, nullptr,
+            reinterpret_cast<half*>(out_res.data_ptr<at::Half>()),
+            nullptr,
+            nullptr, local_pp_u4, g_ipc.d_prepush_seq, 0.0f
+        );
+    } else {
+        ipc_allreduce_hc_kernel<false, false, true><<<1, 256, 0, stream>>>(
+            reinterpret_cast<const half*>(x_local.data_ptr<at::Half>()),
+            reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),
+            nullptr, nullptr,
+            reinterpret_cast<half*>(out_res.data_ptr<at::Half>()),
+            nullptr,
+            nullptr, local_pp_u4, g_ipc.d_prepush_seq, 0.0f
+        );
+    }
+    return out_res;
 }
 
 std::tuple<torch::Tensor, torch::Tensor> ipc_allreduce_hc_combine_norm(
@@ -788,7 +957,7 @@ std::tuple<torch::Tensor, torch::Tensor> ipc_tp2_topk1_reduce(
     const auto* local_flag = reinterpret_cast<const uint32_t*>(g_ipc.local_base + g_ipc.layout.topk_flag_off);
 
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
-    ipc_tp2_topk1_reduce_kernel<<<1, 64, 0, stream>>>(
+    ipc_tp2_topk1_reduce_kernel<false><<<1, 64, 0, stream>>>(
         reinterpret_cast<const half*>(val_c.data_ptr<at::Half>()),
         id_c.data_ptr<int64_t>(),
         out_val.data_ptr<float>(),
@@ -798,6 +967,31 @@ std::tuple<torch::Tensor, torch::Tensor> ipc_tp2_topk1_reduce(
         static_cast<float>(scale), static_cast<float>(soft_cap)
     );
     return {out_id, out_val};
+}
+
+void ipc_tp2_topk1_reduce_f32_into(
+    torch::Tensor local_val,
+    torch::Tensor local_id,
+    torch::Tensor out_val,
+    torch::Tensor out_id
+) {
+    TORCH_CHECK(g_ipc.peer_opened, "sm75_ipc_ops peer not initialized");
+    const int M = static_cast<int>(local_val.numel());
+    TORCH_CHECK(M > 0 && M <= 64 && local_id.numel() == M);
+    auto* peer_buf = reinterpret_cast<Top1Entry*>(g_ipc.peer_base + g_ipc.layout.topk_data_off);
+    auto* peer_flag = reinterpret_cast<uint32_t*>(g_ipc.peer_base + g_ipc.layout.topk_flag_off);
+    const auto* local_buf = reinterpret_cast<const Top1Entry*>(g_ipc.local_base + g_ipc.layout.topk_data_off);
+    const auto* local_flag = reinterpret_cast<const uint32_t*>(g_ipc.local_base + g_ipc.layout.topk_flag_off);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    ipc_tp2_topk1_reduce_kernel<true><<<1, 64, 0, stream>>>(
+        local_val.data_ptr<float>(),
+        local_id.data_ptr<int64_t>(),
+        out_val.data_ptr<float>(),
+        out_id.data_ptr<int64_t>(),
+        peer_buf, peer_flag, local_buf, local_flag,
+        g_ipc.d_topk_seq, M, g_ipc.rank,
+        1.0f, 0.0f
+    );
 }
 
 std::tuple<torch::Tensor, torch::Tensor> ipc_tp2_dflash2_sync_scales(
@@ -836,9 +1030,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("is_ready", &is_ready);
     m.def("shutdown", &shutdown_ipc);
     m.def("ipc_allreduce_hc_combine_norm", &ipc_allreduce_hc_combine_norm);
+    m.def("ipc_allreduce_hc_combine_norm_prepushed", &ipc_allreduce_hc_combine_norm_prepushed);
     m.def("ipc_allreduce_hc_combine", &ipc_allreduce_hc_combine);
+    m.def("ipc_allreduce_hc_combine_prepushed", &ipc_allreduce_hc_combine_prepushed);
+    m.def("get_prepush_ptrs", &get_prepush_ptrs);
+    m.def("get_m1_hc_ptrs", &get_m1_hc_ptrs);
+    m.def("get_lmh_cand_ptrs", &get_lmh_cand_ptrs);
     m.def("ipc_allgather_2d", &ipc_allgather_2d);
     m.def("ipc_tp2_topk1_reduce", &ipc_tp2_topk1_reduce);
+    m.def("ipc_tp2_topk1_reduce_f32_into", &ipc_tp2_topk1_reduce_f32_into);
     m.def("ipc_tp2_dflash2_sync_scales", &ipc_tp2_dflash2_sync_scales);
     m.def("get_hc_tp2_ptrs", &get_hc_tp2_ptrs);
 }

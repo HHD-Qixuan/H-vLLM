@@ -20,7 +20,16 @@ _EXT = None
 _INIT_DONE = False
 _READY = False
 _HC_TP2_PTRS: tuple[int, int, int, int, int, int, int] | None = None
+_M1_HC_PTRS: tuple[int, int, int, int, int, int, int, int, int] | None = None
+_LMH_CAND_PTRS: tuple[int, int, int, int, int, int] | None = None
+_PREPUSH_PTRS: tuple[int, int, int] | None = None
+_PREPUSH_ARMED: bool = False
+_PREPUSH_PENDING: bool = False
 _MAX_AG_BYTES = 8 * 1024 * 1024  # 8 MiB/slot -> covers M<=32 x 124,160 fp16
+_IPC_FUSED_ENABLED = os.environ.get("VLLM_SM75_IPC_FUSED", "1") != "0"
+_IPC_ALLGATHER_ENABLED = os.environ.get("VLLM_SM75_IPC_ALLGATHER", "1") != "0"
+_IPC_DFLASH2_SYNC_ENABLED = os.environ.get("VLLM_DFLASH2_SM75_IPC_SCALE_SYNC", "1") != "0"
+_IPC_EPILOGUE_PREPUSH_ENABLED = os.environ.get("VLLM_SM75_EPILOGUE_PREPUSH", "1") != "0"
 
 
 def _load_ext():
@@ -47,7 +56,7 @@ def ensure_sm75_ipc_ready() -> bool:
     if torch.cuda.is_current_stream_capturing():
         return False
     _INIT_DONE = True
-    if os.environ.get("VLLM_SM75_IPC_FUSED", "1") == "0":
+    if not _IPC_FUSED_ENABLED:
         return False
     if not current_platform.is_cuda() or current_platform.get_device_capability() != (7, 5):
         return False
@@ -122,9 +131,7 @@ def ipc_allreduce_hc_combine(
 
 
 def can_use_ipc_allgather_2d(src: torch.Tensor) -> bool:
-    if not _READY or _EXT is None:
-        return False
-    if os.environ.get("VLLM_SM75_IPC_ALLGATHER", "1") == "0":
+    if not _READY or _EXT is None or not _IPC_ALLGATHER_ENABLED:
         return False
     if not (src.is_cuda and src.is_contiguous() and src.dim() == 2):
         return False
@@ -139,9 +146,7 @@ def ipc_allgather_2d(src: torch.Tensor) -> torch.Tensor:
 
 
 def can_use_ipc_topk1(local_val: torch.Tensor, local_id: torch.Tensor) -> bool:
-    if not _READY or _EXT is None:
-        return False
-    if os.environ.get("VLLM_SM75_IPC_ALLGATHER", "1") == "0":
+    if not _READY or _EXT is None or not _IPC_ALLGATHER_ENABLED:
         return False
     return (
         local_val.is_cuda
@@ -163,12 +168,19 @@ def ipc_tp2_topk1_reduce(
     return _EXT.ipc_tp2_topk1_reduce(local_val, local_id, float(scale), cap)
 
 
+def ipc_tp2_topk1_reduce_f32_into(
+    local_val: torch.Tensor,
+    local_id: torch.Tensor,
+    out_val: torch.Tensor,
+    out_id: torch.Tensor,
+) -> None:
+    _EXT.ipc_tp2_topk1_reduce_f32_into(local_val, local_id, out_val, out_id)
+
+
 def can_use_ipc_dflash2_sync_scales(
     payload: torch.Tensor, scales: torch.Tensor
 ) -> bool:
-    if not _READY or _EXT is None:
-        return False
-    if os.environ.get("VLLM_DFLASH2_SM75_IPC_SCALE_SYNC", "1") == "0":
+    if not _READY or _EXT is None or not _IPC_DFLASH2_SYNC_ENABLED:
         return False
     return (
         hasattr(_EXT, "ipc_tp2_dflash2_sync_scales")
@@ -197,3 +209,96 @@ def get_hc_tp2_ptrs() -> tuple[int, int, int, int, int, int, int] | None:
         return None
     _HC_TP2_PTRS = tuple(int(v) for v in _EXT.get_hc_tp2_ptrs())
     return _HC_TP2_PTRS
+
+
+def get_m1_hc_ptrs() -> tuple[int, int, int, int, int, int, int, int, int] | None:
+    global _M1_HC_PTRS
+    if _M1_HC_PTRS is not None:
+        return _M1_HC_PTRS
+    if not _READY or _EXT is None or not hasattr(_EXT, "get_m1_hc_ptrs"):
+        return None
+    _M1_HC_PTRS = tuple(int(v) for v in _EXT.get_m1_hc_ptrs())
+    return _M1_HC_PTRS
+
+
+def get_lmh_cand_ptrs() -> tuple[int, int, int, int, int, int] | None:
+    global _LMH_CAND_PTRS
+    if _LMH_CAND_PTRS is not None:
+        return _LMH_CAND_PTRS
+    if not _READY or _EXT is None or not hasattr(_EXT, "get_lmh_cand_ptrs"):
+        return None
+    _LMH_CAND_PTRS = tuple(int(v) for v in _EXT.get_lmh_cand_ptrs())
+    return _LMH_CAND_PTRS
+
+
+def get_prepush_ptrs() -> tuple[int, int, int] | None:
+    global _PREPUSH_PTRS
+    if _PREPUSH_PTRS is not None:
+        return _PREPUSH_PTRS
+    if (
+        not _READY
+        or _EXT is None
+        or not _IPC_EPILOGUE_PREPUSH_ENABLED
+        or not hasattr(_EXT, "get_prepush_ptrs")
+    ):
+        return None
+    _PREPUSH_PTRS = tuple(int(v) for v in _EXT.get_prepush_ptrs())
+    return _PREPUSH_PTRS
+
+
+def arm_epilogue_prepush() -> bool:
+    global _PREPUSH_ARMED, _PREPUSH_PENDING
+    if _PREPUSH_PENDING or get_prepush_ptrs() is None:
+        _PREPUSH_ARMED = False
+        return False
+    _PREPUSH_ARMED = True
+    return True
+
+
+def disarm_epilogue_prepush() -> None:
+    global _PREPUSH_ARMED
+    _PREPUSH_ARMED = False
+
+
+def consume_epilogue_prepush_ptrs() -> tuple[int, int] | None:
+    global _PREPUSH_ARMED, _PREPUSH_PENDING
+    if not _PREPUSH_ARMED:
+        return None
+    ptrs = get_prepush_ptrs()
+    if ptrs is None:
+        _PREPUSH_ARMED = False
+        return None
+    _PREPUSH_ARMED = False
+    _PREPUSH_PENDING = True
+    return (ptrs[0], ptrs[2])
+
+
+def consume_prepush_pending() -> bool:
+    global _PREPUSH_PENDING
+    if _PREPUSH_PENDING:
+        _PREPUSH_PENDING = False
+        return True
+    return False
+
+
+def ipc_allreduce_hc_combine_norm_prepushed(
+    x_local: torch.Tensor,
+    residual: torch.Tensor,
+    injection: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    logger.info_once(
+        "Phase 4 Track C1 SM75 GEMV Epilogue Direct NVLink IPC Prepush ACTIVE (M=1, 0-ULP)."
+    )
+    return _EXT.ipc_allreduce_hc_combine_norm_prepushed(
+        x_local, residual, injection, norm_weight, eps
+    )
+
+
+def ipc_allreduce_hc_combine_prepushed(
+    x_local: torch.Tensor,
+    residual: torch.Tensor,
+    injection: torch.Tensor | None,
+) -> torch.Tensor:
+    return _EXT.ipc_allreduce_hc_combine_prepushed(x_local, residual, injection)

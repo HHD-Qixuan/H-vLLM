@@ -143,25 +143,20 @@ RUN --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
     install -m 0644 /qwen4-patches/sm75_fused_fragments.py "$site/vllm/model_executor/layers/"; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-sm75-cublas-paged-wmma.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/nvfp4-kv.patch; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-sm75-decode-wmma.patch; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-prefill-tune.patch; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/ple-mmap-gather.patch; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/tp2-gdn-decode-sm75.patch; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/dflash2-pruned-vocab.patch; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/sm75-deep-opt.patch; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/sm75-phase3-opt.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/sm75-extreme-opt4.patch; \
     install -m 0644 /qwen4-patches/qsa_sm75_prefill.py /qwen4-patches/qsa_sm75_wmma.py \
         /qwen4-patches/qsa_direct_dcp_fp32.py /qwen4-patches/ple_mmap_helper.py \
         /qwen4-patches/sm75_ipc_bridge.py "$site/vllm/models/qwen4_exp/nvidia/"; \
     install -m 0644 /qwen4-patches/qsa_sm75_paged.py /qwen4-patches/qsa_sm75_indexer.py \
         /qwen4-patches/qsa_nvfp4.py "$site/vllm/models/qwen4_exp/nvidia/ops/"; \
     install -m 0644 /qwen4-patches/dflash2_pruned_vocab.py "$site/vllm/model_executor/models/"; \
-    install -m 0644 /qwen4-patches/nf12_linear.py "$site/vllm/model_executor/layers/"; \
+    install -m 0644 /qwen4-patches/nf12_linear.py /qwen4-patches/sm75_exact_lmhead.py "$site/vllm/model_executor/layers/"; \
     g++ -O3 -fopenmp -shared -fPIC /qwen4-patches/ple_mmap_gather.cpp -o "$site/vllm/models/qwen4_exp/nvidia/ple_mmap_gather.so"; \
     TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS="$MAX_JOBS" python3 /qwen4-patches/build-sm75.py "$site"; \
     python3 -m compileall -q "$site/vllm/models/qwen4_exp/nvidia" \
         "$site/vllm/model_executor/layers/sm75_fused_fragments.py" \
         "$site/vllm/model_executor/layers/nf12_linear.py" \
+        "$site/vllm/model_executor/layers/sm75_exact_lmhead.py" \
         "$site/vllm/model_executor/layers/linear.py" \
         "$site/vllm/model_executor/layers/logits_processor.py" \
         "$site/vllm/model_executor/layers/vocab_parallel_embedding.py" \
@@ -176,8 +171,8 @@ RUN --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
         "$site/vllm/model_executor/models/dflash2_sm75.py" \
         "$site/vllm/model_executor/models/dflash2_pruned_vocab.py" \
         "$site/vllm/model_executor/models/qwen3_dflash2.py" \
+        "$site/vllm/v1/worker/gpu/model_runner.py" \
         "$site/vllm/v1/worker/gpu/spec_decode/dflash/utils.py" \
-        "$site/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py" \
         "$site/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py" \
         "$site/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py"
 

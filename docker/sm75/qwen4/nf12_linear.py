@@ -38,6 +38,7 @@ _NF12_STATS: dict[int, list[int]] = {}  # [count, raw_bytes, comp_bytes]
 # stays 4M elems = 8 MiB on aux_stream where only shared_experts 1024x2048 runs).
 _PREFILL_SCRATCH_ELEMS = 16 * 1024 * 1024
 _AUX_PREFILL_SCRATCH_ELEMS = 4 * 1024 * 1024
+_ROUTER_1BAR_ENABLED = os.environ.get("VLLM_SM75_ROUTER_1BAR", "1") != "0"
 
 
 def get_nf12_mode() -> str:
@@ -137,7 +138,7 @@ def nf12_router_topk_softmax_256_k8(
     if (
         2 <= M <= 4
         and hasattr(ext, "nf12_router_topk_softmax_1bar_256_k8")
-        and os.environ.get("VLLM_SM75_ROUTER_1BAR", "1") != "0"
+        and _ROUTER_1BAR_ENABLED
     ):
         ext.nf12_router_topk_softmax_1bar_256_k8(
             x,
@@ -286,7 +287,16 @@ def nf12_down_scaled_add(
 ) -> torch.Tensor:
     ext = get_nf12_ext()
     assert ext is not None
-    # force_mma=True beats SIMT even at M=1 (0.398ms vs 0.416ms on 40L L2-cold bench)
+    pp_ptr, seq_ptr = 0, 0
+    if accumulate and inter.shape[0] == 1 and nf12_w.N == 2048:
+        from vllm.models.qwen4_exp.nvidia.sm75_ipc_bridge import (
+            consume_epilogue_prepush_ptrs,
+        )
+
+        ptrs = consume_epilogue_prepush_ptrs()
+        if ptrs is not None:
+            pp_ptr, seq_ptr = ptrs
+    # force_mma=True beats SIMT even at M=1 (lean M=1 MMA kernel + optional C1 NVLink prepush)
     ext.nf12_down_scaled_add(
         inter,
         nf12_w.packed,
@@ -298,6 +308,8 @@ def nf12_down_scaled_add(
         accumulate,
         inout,
         True,
+        pp_ptr,
+        seq_ptr,
     )
     return inout
 
@@ -436,6 +448,15 @@ def nf12_linear(
     if M == 1:
         x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
         y = torch.empty((1, N), dtype=x.dtype, device=x.device)
+        pp_ptr, seq_ptr = 0, 0
+        if N == 2048 and bias is None and nf12_w.gemv_rpc == 4:
+            from vllm.models.qwen4_exp.nvidia.sm75_ipc_bridge import (
+                consume_epilogue_prepush_ptrs,
+            )
+
+            ptrs = consume_epilogue_prepush_ptrs()
+            if ptrs is not None:
+                pp_ptr, seq_ptr = ptrs
         ext.gemv_sm75(
             x_c,
             nf12_w.packed,
@@ -447,6 +468,8 @@ def nf12_linear(
             y,
             nf12_w.gemv_rpc,
             nf12_w.gemv_warps,
+            pp_ptr,
+            seq_ptr,
         )
         return y if len(orig_shape) == 2 else y.reshape(*orig_shape[:-1], N)
 
