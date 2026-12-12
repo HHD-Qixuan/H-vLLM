@@ -2,6 +2,19 @@
 
 This changelog tracks releases of H-vLLM separately from upstream vLLM and `weicj/vLLM-2080Ti-Definitive` releases.
 
+## v0.3.5-post4-opt5 (H-vLLM · Multi-Arch Base + Full C=4 Concurrency Stack)
+
+- Upgrades the build to multi-arch fatbins (`TORCH_CUDA_ARCH_LIST="7.5;8.6;8.9"`, strictly zero `--use_fast_math`, recorded in `vllm/hvllm/_build_meta.json`), dynamic SM grids, multi-GPU P2P/NVLink/IOMMU preflight (`vllm/hvllm/p2p_preflight.py`), and bounded GPU doorbell spin watchdogs (`hvllm_doorbell.cuh`).
+- Adds full `C=4` (`M=9..32`) concurrency kernel stack with independent env toggles: high-occupancy `NF12 MedM V2` & zero-workspace K-Split-in-CTA `MedM V3` with 16B `uint4` PREPUSH (`nf12_medm_v2.cuh`), 1-pass exact `NF12 TopK` + 1-CTA TP2 merge/filter, 30-layer batched Deferred GDN state commit (`gdn_deferred_commit.cuh` + `vllm/hvllm/gdn_deferred.py`), SMEM-staged `HC-TP2 MedM V2` (`hc_tp2_medm_v2.cuh`), deterministic `NVFP4 MoE MedM V2` with PRMT dequant (`moe_medm_v2.cuh`), and SMEM-staged `DFlash2 W8 MedM V2` (`draft_w8_medm_v2.cuh`).
+- Eliminates the `5.85 ms` `T>0 C=4` GPU idle bubble by replacing per-step pageable `torch.tensor(..., device=dev)` host syncs in `sm75_exact_lmhead.py` with a 4-slot pinned-CPU/GPU async ring buffer (`non_blocking=True`).
+- Adds zero-sync GPU-predicated multi-request `HybridSpec` (`vllm/hvllm/hybrid_spec.py`) with calibrated `C=4` step-cost curve (`12.3..18.6 ms`, overridable via `VLLM_HVLLM_HYBRID_COST_MS_C4`) and gated cross-request `SAM` (`vllm/hvllm/sam_suffix.py`), plus multi-query `hvllm_qsa_attn_ext` and `Q8-MIPS` exact Top-K (`q8_topk_exact.cuh`).
+- 250 W verified results on `2x RTX 2080 Ti 22GB` (`Qwen4-35B-A3B-NVFP4`):
+  - Pure no-draft `C=1`: **`180.29 tok/s`** (`5.55 ms`, `2.03x` vs upstream), `B=4 4K/256`: `360.83 tok/s` (pure decode `490.70`).
+  - DFlash2 `C=1`: `S32K 768.15`, `S4K 757.78`, `C4K 464.42`, `C32K 447.18`, `JSON 741.45`, `code_edit 735.37 tok/s`.
+  - DFlash2 `B=4 4K/256`: **`576.33 tok/s`** (pure decode **`1031.46 tok/s`**, `p50 19.08 ms`, `2.18x` vs upstream `264.27`).
+  - DFlash2 `C=4` (512 tok/req): `T=0 JSON 1504.2` (steady `1662.4`), `T=0.7_k20 JSON 1430.4` (steady `1589.2`), `T=1.0_k20 JSON 1418.7` (steady `1585.6`), `code_edit 1016–1099`, `code 672–806`, `zh 526–578 tok/s` (`step 18.1–21.2 ms`).
+  - 20-prompt KL audit: self-repeat short `step0` `0.000e+00`, decode median `5.41e-5`, top-1 `98.93%`; vs upstream decode median `5.27e-4`, top-1 `97.31%`; Vision/Thinking/Tool/66K Needle all PASS.
+
 ## v0.3.5-post4-opt4 (H-vLLM · Dual RTX 2080 Ti Qwen4)
 
 - Rebrands the repository to `H-vLLM` (first-phase validation targets `Qwen4-35B-A3B` and the Qwen4 family on dual RTX 2080 Ti 22GB NVLink, with generalizable lossless acceleration methods planned for RTX 30-series and additional models).

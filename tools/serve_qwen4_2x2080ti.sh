@@ -119,9 +119,11 @@ start_srv() {
   SPEC_TOKENS=${SPEC_TOKENS:-7}
   DRAFT_ATTN_BACKEND=${DRAFT_ATTN_BACKEND:-TRITON_ATTN}
   DRAFT_KV_DTYPE=${DRAFT_KV_DTYPE:-float16}
-  DRAFT_SAMPLE_METHOD=${DRAFT_SAMPLE_METHOD:-greedy}
+  DRAFT_SAMPLE_METHOD=${DRAFT_SAMPLE_METHOD:-probabilistic}
+  REJECTION_SAMPLE_METHOD=${REJECTION_SAMPLE_METHOD:-block}
+  ENABLE_ADAPTIVE_VERIFICATION=${ENABLE_ADAPTIVE_VERIFICATION:-0}
   KV_CACHE_LAYOUT=${KV_CACHE_LAYOUT:-BLHNC}
-  CUDAGRAPH_CONFIG=${CUDAGRAPH_CONFIG:-'{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'}
+  CUDAGRAPH_CONFIG=${CUDAGRAPH_CONFIG:-'{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,3,4]}'}
   ADDITIONAL_CONFIG=${ADDITIONAL_CONFIG:-'{"gdn_prefill_backend":"flashqla_legacy"}'}
   ENABLE_PREFIX_CACHING=${ENABLE_PREFIX_CACHING:-1}
   LANGUAGE_MODEL_ONLY=${LANGUAGE_MODEL_ONLY:-0}
@@ -207,9 +209,9 @@ start_srv() {
   fi
 
   if [[ "$SPEC_METHOD" != "none" ]]; then
-    SPEC_JSON=$("$PYTHON_BIN" - "$SPEC_METHOD" "$SPEC_TOKENS" "$DRAFT_DIR" "$DRAFT_ATTN_BACKEND" "$DRAFT_KV_DTYPE" "$DRAFT_SAMPLE_METHOD" "${DISABLE_PADDED_DRAFTER:-0}" "${USE_LOCAL_ARGMAX:-0}" "${DRAFT_TP_SIZE:-}" <<'PY'
+    SPEC_JSON=$("$PYTHON_BIN" - "$SPEC_METHOD" "$SPEC_TOKENS" "$DRAFT_DIR" "$DRAFT_ATTN_BACKEND" "$DRAFT_KV_DTYPE" "$DRAFT_SAMPLE_METHOD" "${REJECTION_SAMPLE_METHOD:-block}" "${ENABLE_ADAPTIVE_VERIFICATION:-0}" "${DISABLE_PADDED_DRAFTER:-0}" "${USE_LOCAL_ARGMAX:-0}" "${DRAFT_TP_SIZE:-}" <<'PY'
 import json, sys
-method, toks, model, backend, kv, sample, dis_pad, local_argmax, draft_tp = sys.argv[1:]
+method, toks, model, backend, kv, sample, rej, adapt, dis_pad, local_argmax, draft_tp = sys.argv[1:]
 cfg = {
     "method": method,
     "num_speculative_tokens": int(toks),
@@ -218,6 +220,12 @@ cfg = {
     "kv_cache_dtype": kv,
     "draft_sample_method": sample,
 }
+if rej:
+    cfg["rejection_sample_method"] = rej
+if adapt == "1":
+    cfg["enable_adaptive_verification"] = True
+elif adapt == "0":
+    cfg["enable_adaptive_verification"] = False
 if dis_pad == "1":
     cfg["disable_padded_drafter_batch"] = True
 if local_argmax == "1":

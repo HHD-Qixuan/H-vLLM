@@ -14,16 +14,14 @@ Controlled by VLLM_SM75_NF12_MODE:
 """
 from __future__ import annotations
 
-import importlib.util
 import os
 from dataclasses import dataclass
-from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
+from vllm.hvllm.arch_caps import load_hvllm_extension
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -39,6 +37,9 @@ _NF12_STATS: dict[int, list[int]] = {}  # [count, raw_bytes, comp_bytes]
 _PREFILL_SCRATCH_ELEMS = 16 * 1024 * 1024
 _AUX_PREFILL_SCRATCH_ELEMS = 4 * 1024 * 1024
 _ROUTER_1BAR_ENABLED = os.environ.get("VLLM_SM75_ROUTER_1BAR", "1") != "0"
+_NF12_MEDM_ENABLED = os.environ.get("VLLM_HVLLM_NF12_MEDM", "1") != "0"
+_NF12_MEDM_V2_ENABLED = os.environ.get("VLLM_HVLLM_NF12_MEDM_V2", "1") != "0"
+_NF12_MEDM_V3_ENABLED = os.environ.get("VLLM_HVLLM_NF12_MEDM_V3", "1") != "0"
 
 
 def get_nf12_mode() -> str:
@@ -59,19 +60,12 @@ def get_nf12_ext():
     _NF12_TRIED = True
     if get_nf12_mode() == "off":
         return None
-    if not current_platform.is_cuda() or current_platform.get_device_capability() != (7, 5):
+    mod = load_hvllm_extension("nf12_sm75_ext", __file__)
+    if mod is None:
         return None
-    so_path = Path(__file__).with_name("nf12_sm75_ext.so")
-    if not so_path.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("nf12_sm75_ext", str(so_path))
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
     _NF12_EXT = mod
     logger.info_once(
-        "Route 2 SM75 0-ULP FP16-NF12 lossless weight compression ACTIVE (mode=%s).",
+        "H-vLLM 0-ULP FP16-NF12 lossless weight compression ACTIVE (mode=%s).",
         get_nf12_mode(),
     )
     return _NF12_EXT
@@ -85,7 +79,7 @@ def _ensure_ws(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     if bufs is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("NF12 workspace must be allocated before CUDA graph capture")
-        ws = torch.empty((4 * 32 * 8192,), dtype=torch.float32, device=device)
+        ws = torch.empty((8 * 32 * 8192,), dtype=torch.float32, device=device)
         td = torch.zeros((8192,), dtype=torch.int32, device=device)
         bufs = (ws, td)
         _NF12_WS[key] = bufs
@@ -112,14 +106,6 @@ def _ensure_p2_buffers(
     return bufs
 
 
-def ensure_nf12_stream_buffers(device: torch.device, stream: torch.cuda.Stream) -> None:
-    """Preallocate stream-private NF12 workspace & P2 buffers before CUDA graph capture."""
-    if torch.cuda.is_current_stream_capturing():
-        return
-    with torch.cuda.stream(stream):
-        _ensure_p2_buffers(device)
-
-
 def nf12_router_topk_softmax_256_k8(
     x: torch.Tensor,
     nf12_w: NF12Weight,
@@ -128,6 +114,7 @@ def nf12_router_topk_softmax_256_k8(
     renormalize: bool = True,
     pad_mask: torch.Tensor | None = None,
     meta_i32: torch.Tensor | None = None,
+    active_m: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     ext = get_nf12_ext()
     assert ext is not None
@@ -154,9 +141,10 @@ def nf12_router_topk_softmax_256_k8(
             layer_done,
             rsk,
             meta_i32,
+            active_m,
         )
         return topk_weights, topk_ids
-    if meta_i32 is not None and M > 1:
+    if (meta_i32 is not None or active_m is not None) and M > 1:
         ext.nf12_router_topk_softmax_256_k8(
             x,
             nf12_w.packed,
@@ -173,6 +161,7 @@ def nf12_router_topk_softmax_256_k8(
             layer_done,
             rsk,
             meta_i32,
+            active_m,
         )
     else:
         ext.nf12_router_topk_softmax_256_k8(
@@ -236,6 +225,55 @@ def nf12_router_shared_gate_up_m1(
     return sh_inter_out, gate_scale
 
 
+def nf12_router_shared_gate_up_smallm(
+    x: torch.Tensor,
+    router_nf12: NF12Weight,
+    sh_gu_nf12: NF12Weight,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    renormalize: bool = True,
+    pad_mask: torch.Tensor | None = None,
+    meta_i32: torch.Tensor | None = None,
+    gate_w: torch.Tensor | None = None,
+    sh_inter_out: torch.Tensor | None = None,
+    active_m: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Phase 7 P7-1b: Single-stream 65-CTA M=2..8 fused Router+TopK+Group + Shared GateUp+SiLU (+ Shared Gate)."""
+    ext = get_nf12_ext()
+    assert ext is not None
+    M = int(x.shape[0])
+    N_half = sh_gu_nf12.N // 2
+    if sh_inter_out is None:
+        sh_inter_out = torch.empty((M, N_half), dtype=x.dtype, device=x.device)
+    ws, td = _ensure_ws(x.device)
+    _, layer_done, gs_buf = _ensure_p2_buffers(x.device)
+    gate_scale = gs_buf[:M] if gate_w is not None else None
+    ext.nf12_router_shared_gate_up_smallm(
+        x,
+        router_nf12.packed,
+        router_nf12.escapes,
+        router_nf12.exp_base,
+        topk_weights,
+        topk_ids,
+        renormalize,
+        pad_mask,
+        ws,
+        td,
+        layer_done,
+        meta_i32,
+        sh_gu_nf12.packed,
+        sh_gu_nf12.escapes,
+        sh_gu_nf12.exp_base,
+        N_half,
+        router_nf12.K,
+        gate_w,
+        gate_scale,
+        sh_inter_out,
+        active_m,
+    )
+    return sh_inter_out, gate_scale
+
+
 def nf12_gate_up_silu(
     x: torch.Tensor,
     nf12_w: NF12Weight,
@@ -252,6 +290,29 @@ def nf12_gate_up_silu(
     if gate_w is not None:
         _, _, gs_buf = _ensure_p2_buffers(x.device)
         gate_scale = gs_buf[:M]
+    if (
+        _NF12_MEDM_V2_ENABLED
+        and 9 <= M <= 32
+        and N_half <= 512
+        and nf12_w.K >= 1024
+        and hasattr(ext, "nf12_gate_up_silu_medm_v2")
+    ):
+        ws, td = _ensure_ws(x.device)
+        ext.nf12_gate_up_silu_medm_v2(
+            x,
+            nf12_w.packed,
+            nf12_w.escapes,
+            nf12_w.exp_base,
+            N_half,
+            nf12_w.K,
+            gate_w,
+            gate_scale,
+            out,
+            8,
+            ws,
+            td,
+        )
+        return out, gate_scale
     if M == 1:
         sk = 0
         ws, td = None, None
@@ -476,8 +537,94 @@ def nf12_linear(
     if M <= 32:
         x_c = x_2d if x_2d.stride(1) == 1 else x_2d.contiguous()
         y = torch.empty((M, N), dtype=x.dtype, device=x.device)
+        if (
+            _NF12_MEDM_V3_ENABLED
+            and 9 <= M <= 32
+            and N <= 2048
+            and (K % 64) == 0
+            and (x_c.data_ptr() & 15) == 0
+            and (x_c.stride(0) & 7) == 0
+            and (y.data_ptr() & 15) == 0
+            and (y.stride(0) & 7) == 0
+            and hasattr(ext, "small_m_mma_medm_v3")
+        ):
+            pp_ptr, seq_ptr = 0, 0
+            if N == 2048 and bias is None:
+                from vllm.models.qwen4_exp.nvidia.sm75_ipc_bridge import (
+                    consume_sm_epilogue_prepush_ptrs,
+                )
+
+                ptrs = consume_sm_epilogue_prepush_ptrs()
+                if ptrs is not None:
+                    pp_ptr, seq_ptr = ptrs
+            ext.small_m_mma_medm_v3(
+                x_c,
+                nf12_w.packed,
+                nf12_w.escapes,
+                nf12_w.exp_base,
+                N,
+                K,
+                bias,
+                y,
+                pp_ptr,
+                seq_ptr,
+            )
+            return y if len(orig_shape) == 2 else y.reshape(*orig_shape[:-1], N)
+        if (
+            _NF12_MEDM_V2_ENABLED
+            and 9 <= M <= 32
+            and N <= 16384
+            and (K % 64) == 0
+            and (x_c.data_ptr() & 15) == 0
+            and (x_c.stride(0) & 7) == 0
+            and (y.data_ptr() & 15) == 0
+            and (y.stride(0) & 7) == 0
+            and hasattr(ext, "small_m_mma_medm_v2")
+        ):
+            ws, td = _ensure_ws(x.device)
+            if N <= 2048 and N * 8 * M <= ws.numel():
+                sk = 8
+            elif N <= 8192 and N * 4 * M <= ws.numel():
+                sk = 4
+            else:
+                sk = 1
+            pp_ptr, seq_ptr = 0, 0
+            if N == 2048 and bias is None:
+                from vllm.models.qwen4_exp.nvidia.sm75_ipc_bridge import (
+                    consume_sm_epilogue_prepush_ptrs,
+                )
+
+                ptrs = consume_sm_epilogue_prepush_ptrs()
+                if ptrs is not None:
+                    pp_ptr, seq_ptr = ptrs
+            ext.small_m_mma_medm_v2(
+                x_c,
+                nf12_w.packed,
+                nf12_w.escapes,
+                nf12_w.exp_base,
+                N,
+                K,
+                bias,
+                y,
+                4,
+                sk,
+                ws if sk > 1 else None,
+                td if sk > 1 else None,
+                pp_ptr,
+                seq_ptr,
+            )
+            return y if len(orig_shape) == 2 else y.reshape(*orig_shape[:-1], N)
         if M <= 8:
             mw, sk = nf12_w.mma_warps, nf12_w.mma_split_k
+        elif (
+            _NF12_MEDM_ENABLED
+            and (N >= 6176 or (N >= 4096 and M >= 24))
+            and (x_c.data_ptr() & 15) == 0
+            and (x_c.stride(0) & 7) == 0
+            and (y.data_ptr() & 15) == 0
+            and (y.stride(0) & 7) == 0
+        ):
+            mw, sk = -2, 1
         elif N >= 16384:
             # Avoid MGroups=2/4 register spills on lm_head at M=16..32
             mw, sk = 2, 1
@@ -486,6 +633,15 @@ def nf12_linear(
         else:
             mw, sk = nf12_w.mma_warps, nf12_w.mma_split_k
         ws, td = _ensure_ws(x.device) if sk > 1 else (None, None)
+        pp_ptr, seq_ptr = 0, 0
+        if 2 <= M <= 32 and N == 2048 and bias is None and sk <= 1:
+            from vllm.models.qwen4_exp.nvidia.sm75_ipc_bridge import (
+                consume_sm_epilogue_prepush_ptrs,
+            )
+
+            ptrs = consume_sm_epilogue_prepush_ptrs()
+            if ptrs is not None:
+                pp_ptr, seq_ptr = ptrs
         ext.small_m_mma_sm75(
             x_c,
             nf12_w.packed,
@@ -499,6 +655,8 @@ def nf12_linear(
             sk,
             ws,
             td,
+            pp_ptr,
+            seq_ptr,
         )
         return y if len(orig_shape) == 2 else y.reshape(*orig_shape[:-1], N)
 

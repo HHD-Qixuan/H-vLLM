@@ -25,10 +25,6 @@ logger = init_logger(__name__)
 # All presets are multiples of 256 (128 per TP2 rank for optimal Tensor Core alignment)
 # and retain all 276 Qwen4 special/control tokens [248044..248320).
 _PRESETS: dict[str, list[tuple[int, int]]] = {
-    # 90,112 tokens (36.3% of 248,320; 45,056/rank): core code/ASCII + top 24.3K CJK + specials
-    "90k": [(0, 65536), (98304, 122604), (248044, 248320)],
-    # 114,688 tokens (46.2% of 248,320; 57,344/rank): 82K code/ASCII + 32.5K CJK + specials
-    "114k": [(0, 81920), (98304, 130796), (248044, 248320)],
     # 147,456 tokens (59.4% of 248,320; 73,728/rank): 100% ASCII/code + 99.9% CJK + specials
     "147k": [(0, 147180), (248044, 248320)],
 }
@@ -77,20 +73,46 @@ class PrunedDraftLMHead:
         total_kept: int,
     ) -> None:
         self.local_weight = local_weight  # [N_local, H], fp16 contiguous on GPU
+        self._dq_w = None
         self._nf12_w = None
         try:
-            from vllm.model_executor.layers.nf12_linear import (
-                encode_nf12,
-                get_nf12_mode,
+            from vllm.model_executor.layers.sm75_draft_quant import (
+                encode_draft_quant,
+                get_draft_lmhead_quant_mode,
             )
 
-            if get_nf12_mode() in ("lm_head_only", "all_dense"):
-                enc = encode_nf12(local_weight, need_prefill_scratch=False)
-                if enc is not None:
-                    self._nf12_w = enc
+            dq_mode = get_draft_lmhead_quant_mode()
+            if dq_mode != "off":
+                enc_dq = encode_draft_quant(
+                    local_weight, dq_mode, need_prefill_scratch=False
+                )
+                if enc_dq is not None:
+                    self._dq_w = enc_dq
                     self.local_weight = None
-        except Exception:
-            pass
+                    logger.info_once(
+                        "Phase 7 P7-2a SM75 Draft-Only %s Fused PrunedDraftLMHead+TopK16 ACTIVE "
+                        "(N_local=%d, %.1f MiB/rank, lossless to target).",
+                        dq_mode.upper(),
+                        enc_dq.N,
+                        (enc_dq.packed.numel() + enc_dq.scales.numel() * enc_dq.scales.element_size())
+                        / (1024 * 1024),
+                    )
+        except Exception as exc:
+            logger.warning("Draft quant lmhead init failed (%s); falling back.", exc)
+        if self._dq_w is None:
+            try:
+                from vllm.model_executor.layers.nf12_linear import (
+                    encode_nf12,
+                    get_nf12_mode,
+                )
+
+                if get_nf12_mode() in ("lm_head_only", "all_dense"):
+                    enc = encode_nf12(local_weight, need_prefill_scratch=False)
+                    if enc is not None:
+                        self._nf12_w = enc
+                        self.local_weight = None
+            except Exception:
+                pass
         self.local_d2t = local_d2t        # [N_local], int64 contiguous on GPU
         self.tp_size = tp_size
         self.scale = scale
@@ -174,23 +196,42 @@ class PrunedDraftLMHead:
     def get_top_k_tokens(
         self, hidden_states: torch.Tensor, k: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self._nf12_w is not None:
-            from vllm.model_executor.layers.nf12_linear import nf12_linear
+        if self._dq_w is not None and 1 <= k <= 16:
+            from vllm.model_executor.layers.sm75_draft_quant import (
+                draft_quant_lmhead_topk16,
+            )
 
-            local_logits = nf12_linear(hidden_states, self._nf12_w)
+            values, ids = draft_quant_lmhead_topk16(
+                hidden_states, self._dq_w, self.local_d2t, k
+            )
         else:
-            local_logits = F.linear(hidden_states, self.local_weight)
-        values, local_pos = _topk(local_logits, k)
-        ids = self.local_d2t[local_pos]
-        if self.tp_size == 2 and k == 1:
+            if self._nf12_w is not None:
+                from vllm.model_executor.layers.nf12_linear import nf12_linear
+
+                local_logits = nf12_linear(hidden_states, self._nf12_w)
+            else:
+                local_logits = F.linear(hidden_states, self.local_weight)
+            values, local_pos = _topk(local_logits, k)
+            ids = self.local_d2t[local_pos]
+        if self.tp_size == 2:
             try:
                 from vllm.models.qwen4_exp.nvidia.sm75_ipc_bridge import (
                     can_use_ipc_topk1,
+                    can_use_ipc_topk_merge,
                     ipc_tp2_topk1_reduce,
+                    ipc_tp2_topk_merge,
                 )
 
-                if can_use_ipc_topk1(values, ids):
+                if k == 1 and can_use_ipc_topk1(values, ids):
                     return ipc_tp2_topk1_reduce(
+                        values, ids, self.scale, self.soft_cap
+                    )
+                if 1 <= k <= 16 and can_use_ipc_topk_merge(values, ids):
+                    logger.info_once(
+                        "Phase 7 P7-2a SM75 1-Kernel TP2 NVLink IPC TopK-%d Merge ACTIVE (kills 2x NCCL AllGather).",
+                        k,
+                    )
+                    return ipc_tp2_topk_merge(
                         values, ids, self.scale, self.soft_cap
                     )
             except Exception:

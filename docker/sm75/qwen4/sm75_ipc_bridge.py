@@ -3,16 +3,14 @@
 
 from __future__ import annotations
 
-import importlib.util
 import os
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
 
 from vllm.distributed import get_tp_group
+from vllm.hvllm.arch_caps import hvllm_kernels_enabled, load_hvllm_extension
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -21,10 +19,13 @@ _INIT_DONE = False
 _READY = False
 _HC_TP2_PTRS: tuple[int, int, int, int, int, int, int] | None = None
 _M1_HC_PTRS: tuple[int, int, int, int, int, int, int, int, int] | None = None
+_SM_HC_PTRS: tuple[int, int, int, int, int, int, int, int, int, int] | None = None
 _LMH_CAND_PTRS: tuple[int, int, int, int, int, int] | None = None
 _PREPUSH_PTRS: tuple[int, int, int] | None = None
 _PREPUSH_ARMED: bool = False
 _PREPUSH_PENDING: bool = False
+_SM_PREPUSH_ARMED: bool = False
+_SM_PREPUSH_PENDING: bool = False
 _MAX_AG_BYTES = 8 * 1024 * 1024  # 8 MiB/slot -> covers M<=32 x 124,160 fp16
 _IPC_FUSED_ENABLED = os.environ.get("VLLM_SM75_IPC_FUSED", "1") != "0"
 _IPC_ALLGATHER_ENABLED = os.environ.get("VLLM_SM75_IPC_ALLGATHER", "1") != "0"
@@ -36,29 +37,19 @@ def _load_ext():
     global _EXT
     if _EXT is not None:
         return _EXT
-    so_path = Path(__file__).with_name("sm75_ipc_ops_ext.so")
-    if not so_path.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("sm75_ipc_ops_ext", str(so_path))
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    _EXT = mod
+    _EXT = load_hvllm_extension("sm75_ipc_ops_ext", __file__)
     return _EXT
 
 
 def ensure_sm75_ipc_ready() -> bool:
-    """Lazily initialize TP2 NVLink IPC workspace in lockstep on both TP ranks."""
+    """Lazily initialize TP2 P2P/NVLink IPC workspace in lockstep on both TP ranks."""
     global _INIT_DONE, _READY
     if _INIT_DONE:
         return _READY
     if torch.cuda.is_current_stream_capturing():
         return False
     _INIT_DONE = True
-    if not _IPC_FUSED_ENABLED:
-        return False
-    if not current_platform.is_cuda() or current_platform.get_device_capability() != (7, 5):
+    if not _IPC_FUSED_ENABLED or not hvllm_kernels_enabled():
         return False
 
     try:
@@ -83,6 +74,19 @@ def ensure_sm75_ipc_ready() -> bool:
         assert peer_info is not None
         peer_rank, peer_dev, peer_handle = peer_info
         assert peer_rank == 1 - rank
+
+        from vllm.hvllm.p2p_preflight import run_p2p_preflight
+
+        pf = run_p2p_preflight(local_dev, peer_dev)
+        pf_all = [None, None]
+        dist.all_gather_object(pf_all, pf.p2p_safe, group=tp_group.cpu_group)
+        if not all(pf_all):
+            ext.shutdown()
+            logger.warning(
+                "H-vLLM P2P preflight blocked custom IPC (%s); falling back to NCCL.",
+                pf.reason,
+            )
+            return False
 
         ok = bool(ext.open_peer_handle(peer_dev, peer_handle))
         ok_all = [None, None]
@@ -168,6 +172,33 @@ def ipc_tp2_topk1_reduce(
     return _EXT.ipc_tp2_topk1_reduce(local_val, local_id, float(scale), cap)
 
 
+def can_use_ipc_topk_merge(local_val: torch.Tensor, local_id: torch.Tensor) -> bool:
+    if not _READY or _EXT is None or not _IPC_ALLGATHER_ENABLED:
+        return False
+    return (
+        hasattr(_EXT, "ipc_tp2_topk_merge")
+        and local_val.is_cuda
+        and local_id.is_cuda
+        and local_val.dim() == 2
+        and local_id.dim() == 2
+        and local_val.shape == local_id.shape
+        and local_val.dtype in (torch.float16, torch.float32)
+        and local_id.dtype == torch.int64
+        and 1 <= local_val.shape[0] <= 32
+        and 1 <= local_val.shape[1] <= 16
+    )
+
+
+def ipc_tp2_topk_merge(
+    local_val: torch.Tensor,
+    local_id: torch.Tensor,
+    scale: float,
+    soft_cap: float | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cap = float(soft_cap) if soft_cap is not None else 0.0
+    return _EXT.ipc_tp2_topk_merge(local_val, local_id, float(scale), cap)
+
+
 def ipc_tp2_topk1_reduce_f32_into(
     local_val: torch.Tensor,
     local_id: torch.Tensor,
@@ -219,6 +250,16 @@ def get_m1_hc_ptrs() -> tuple[int, int, int, int, int, int, int, int, int] | Non
         return None
     _M1_HC_PTRS = tuple(int(v) for v in _EXT.get_m1_hc_ptrs())
     return _M1_HC_PTRS
+
+
+def get_sm_hc_ptrs() -> tuple[int, int, int, int, int, int, int, int, int, int] | None:
+    global _SM_HC_PTRS
+    if _SM_HC_PTRS is not None:
+        return _SM_HC_PTRS
+    if not _READY or _EXT is None or not hasattr(_EXT, "get_sm_hc_ptrs"):
+        return None
+    _SM_HC_PTRS = tuple(int(v) for v in _EXT.get_sm_hc_ptrs())
+    return _SM_HC_PTRS
 
 
 def get_lmh_cand_ptrs() -> tuple[int, int, int, int, int, int] | None:
@@ -277,6 +318,48 @@ def consume_prepush_pending() -> bool:
     global _PREPUSH_PENDING
     if _PREPUSH_PENDING:
         _PREPUSH_PENDING = False
+        return True
+    return False
+
+
+def arm_sm_epilogue_prepush() -> bool:
+    global _SM_PREPUSH_ARMED, _SM_PREPUSH_PENDING
+    if (
+        not _IPC_EPILOGUE_PREPUSH_ENABLED
+        or os.environ.get("VLLM_SM75_HC_FUSED_1K", "1") == "0"
+        or os.environ.get("VLLM_SM75_HC_TP2", "1") == "0"
+        or os.environ.get("VLLM_SM75_NF12_HC", "1") == "0"
+        or _SM_PREPUSH_PENDING
+        or get_sm_hc_ptrs() is None
+    ):
+        _SM_PREPUSH_ARMED = False
+        return False
+    _SM_PREPUSH_ARMED = True
+    return True
+
+
+def disarm_sm_epilogue_prepush() -> None:
+    global _SM_PREPUSH_ARMED
+    _SM_PREPUSH_ARMED = False
+
+
+def consume_sm_epilogue_prepush_ptrs() -> tuple[int, int] | None:
+    global _SM_PREPUSH_ARMED, _SM_PREPUSH_PENDING
+    if not _SM_PREPUSH_ARMED:
+        return None
+    ptrs = get_sm_hc_ptrs()
+    if ptrs is None:
+        _SM_PREPUSH_ARMED = False
+        return None
+    _SM_PREPUSH_ARMED = False
+    _SM_PREPUSH_PENDING = True
+    return (ptrs[5], ptrs[7])
+
+
+def consume_sm_prepush_pending() -> bool:
+    global _SM_PREPUSH_PENDING
+    if _SM_PREPUSH_PENDING:
+        _SM_PREPUSH_PENDING = False
         return True
     return False
 

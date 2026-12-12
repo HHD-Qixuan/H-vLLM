@@ -9,14 +9,23 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <mutex>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+#ifndef RWF_NOWAIT
+#define RWF_NOWAIT 0x00000008
+#endif
 
 namespace {
 
@@ -45,10 +54,19 @@ inline uint64_t mix64(uint64_t x) {
     return x;
 }
 
-inline int64_t now_ns() {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+inline bool pread_exact(int fd, uint8_t* dst, size_t nbytes, off_t off) {
+    size_t done = 0;
+    while (done < nbytes) {
+        ssize_t r = pread(fd, dst + done, nbytes - done, off + static_cast<off_t>(done));
+        if (r > 0) {
+            done += static_cast<size_t>(r);
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
 }
 
 struct AsyncPleState {
@@ -56,8 +74,11 @@ struct AsyncPleState {
     std::atomic<bool> stop_flag{false};
     std::thread worker;
 
-    // Shard mmap metadata
+    // Shard mmap metadata + optional fd/base metadata for zero-fault preadv2(RWF_NOWAIT)
     std::vector<uint64_t> shard_addrs;
+    std::vector<int> shard_fds;
+    std::vector<uint64_t> shard_bases;
+    bool use_nowait_pread = false;
     int64_t shard_size = 0;
     int64_t org_vocab_size = 0;
     int64_t row_bytes = 0;
@@ -77,7 +98,60 @@ struct AsyncPleState {
 
     // Direct-mapped lock-free hot-row cache (owned solely by worker thread)
     CacheSlot* cache = nullptr;
-    int cold_streak = 0;
+
+    // Lightweight helper pool for concurrent NVMe cold pread_exact (QD > 1 on C=2/4 M=16..32)
+    std::vector<std::thread> cold_workers;
+    std::mutex cold_mu;
+    std::condition_variable cold_cv;
+    std::condition_variable cold_done_cv;
+    uint64_t cold_gen = 0;
+    const int* cur_cold_fd = nullptr;
+    const uint64_t* cur_cold_off = nullptr;
+    const uint8_t* const* cur_cold_src = nullptr;
+    uint8_t* const* cur_cold_dst = nullptr;
+    int cur_num_cold = 0;
+    int cur_cold_active = 0;
+    std::atomic<int> cur_cold_next{0};
+    std::atomic<int> cur_cold_done{0};
+
+    void run_cold_work(int n) {
+        while (true) {
+            const int c = cur_cold_next.fetch_add(1, std::memory_order_relaxed);
+            if (c >= n) break;
+            if (!pread_exact(cur_cold_fd[c], cur_cold_dst[c], static_cast<size_t>(kFastRowBytes),
+                             static_cast<off_t>(cur_cold_off[c]))) {
+                std::memcpy(cur_cold_dst[c], cur_cold_src[c], kFastRowBytes);
+            }
+            cur_cold_done.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+
+    void cold_worker_loop() {
+        uint64_t seen_gen = 0;
+        while (true) {
+            int n = 0;
+            {
+                std::unique_lock<std::mutex> lk(cold_mu);
+                cold_cv.wait(lk, [&] {
+                    return stop_flag.load(std::memory_order_acquire) ||
+                           (cold_gen != seen_gen && cur_num_cold > 0);
+                });
+                if (stop_flag.load(std::memory_order_acquire)) return;
+                seen_gen = cold_gen;
+                n = cur_num_cold;
+                ++cur_cold_active;
+            }
+            run_cold_work(n);
+            {
+                std::lock_guard<std::mutex> lk(cold_mu);
+                --cur_cold_active;
+                if (cur_cold_active == 0 &&
+                    cur_cold_done.load(std::memory_order_acquire) >= cur_num_cold) {
+                    cold_done_cv.notify_one();
+                }
+            }
+        }
+    }
 
     int gather_rows(const int64_t* ids, int32_t num_ids, uint8_t* out) {
         if (num_ids <= 0) return 0;
@@ -85,6 +159,105 @@ struct AsyncPleState {
         const uint64_t* addrs = shard_addrs.data();
 
         if (row_bytes == kFastRowBytes && num_ids <= 1024) {
+            if (use_nowait_pread) {
+                const int* fds = shard_fds.data();
+                const uint64_t* bases = shard_bases.data();
+                int cold_fd[1024];
+                uint64_t cold_off[1024];
+                const uint8_t* cold_src[1024];
+                uint8_t* cold_dst[1024];
+                int64_t cold_id[1024];
+                int num_cold = 0;
+
+                for (int32_t i = 0; i < num_ids; ++i) {
+                    const int64_t id = ids[i];
+                    if (__builtin_expect(id < 0 || id >= org_vocab_size, 0)) return -1;
+                    const uint64_t tag = static_cast<uint64_t>(id) + 1ULL;
+                    const size_t slot_idx = mix64(static_cast<uint64_t>(id)) & kCacheMask;
+                    CacheSlot& slot = cache[slot_idx];
+                    uint8_t* dst = out + static_cast<size_t>(i) * kFastRowBytes;
+                    if (slot.tag == tag) {
+                        std::memcpy(dst, slot.data, kFastRowBytes);
+                        continue;
+                    }
+                    const int64_t shard = id / shard_size;
+                    if (__builtin_expect(shard < 0 || shard >= n_shards, 0)) return -1;
+                    const int64_t local = id - shard * shard_size;
+                    const int fd = fds[shard];
+                    const uint64_t off = bases[shard] + static_cast<uint64_t>(local) * kFastRowBytes;
+                    struct iovec iov = {dst, static_cast<size_t>(kFastRowBytes)};
+                    ssize_t r = preadv2(fd, &iov, 1, static_cast<off_t>(off), RWF_NOWAIT);
+                    if (__builtin_expect(r == kFastRowBytes, 1)) {
+                        std::memcpy(slot.data, dst, kFastRowBytes);
+                        slot.tag = tag;
+                    } else {
+                        cold_fd[num_cold] = fd;
+                        cold_off[num_cold] = off;
+                        cold_src[num_cold] = reinterpret_cast<const uint8_t*>(addrs[shard]) +
+                                             static_cast<size_t>(local) * kFastRowBytes;
+                        cold_dst[num_cold] = dst;
+                        cold_id[num_cold] = id;
+                        ++num_cold;
+                        // Queue async NVMe readahead immediately while scanning remaining rows.
+                        {
+                            const uint64_t pg = off & ~4095ULL;
+                            const uint64_t end_pg = (off + static_cast<uint64_t>(kFastRowBytes) - 1ULL) & ~4095ULL;
+                            posix_fadvise(fd, static_cast<off_t>(pg),
+                                          static_cast<off_t>(end_pg - pg + 4096ULL),
+                                          POSIX_FADV_WILLNEED);
+                        }
+                    }
+                }
+
+                if (num_cold >= 2 && !cold_workers.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(cold_mu);
+                        cur_cold_fd = cold_fd;
+                        cur_cold_off = cold_off;
+                        cur_cold_src = cold_src;
+                        cur_cold_dst = cold_dst;
+                        cur_num_cold = num_cold;
+                        cur_cold_next.store(0, std::memory_order_relaxed);
+                        cur_cold_done.store(0, std::memory_order_relaxed);
+                        ++cold_gen;
+                    }
+                    cold_cv.notify_all();
+                    run_cold_work(num_cold);
+                    {
+                        std::unique_lock<std::mutex> lk(cold_mu);
+                        cold_done_cv.wait(lk, [&] {
+                            return cur_cold_done.load(std::memory_order_acquire) >= num_cold &&
+                                   cur_cold_active == 0;
+                        });
+                        cur_num_cold = 0;
+                        cur_cold_fd = nullptr;
+                        cur_cold_off = nullptr;
+                        cur_cold_src = nullptr;
+                        cur_cold_dst = nullptr;
+                    }
+                    for (int c = 0; c < num_cold; ++c) {
+                        const int64_t id = cold_id[c];
+                        const uint64_t tag = static_cast<uint64_t>(id) + 1ULL;
+                        CacheSlot& slot = cache[mix64(static_cast<uint64_t>(id)) & kCacheMask];
+                        std::memcpy(slot.data, cold_dst[c], kFastRowBytes);
+                        slot.tag = tag;
+                    }
+                } else {
+                    for (int c = 0; c < num_cold; ++c) {
+                        if (!pread_exact(cold_fd[c], cold_dst[c], static_cast<size_t>(kFastRowBytes),
+                                         static_cast<off_t>(cold_off[c]))) {
+                            std::memcpy(cold_dst[c], cold_src[c], kFastRowBytes);
+                        }
+                        const int64_t id = cold_id[c];
+                        const uint64_t tag = static_cast<uint64_t>(id) + 1ULL;
+                        CacheSlot& slot = cache[mix64(static_cast<uint64_t>(id)) & kCacheMask];
+                        std::memcpy(slot.data, cold_dst[c], kFastRowBytes);
+                        slot.tag = tag;
+                    }
+                }
+                return 0;
+            }
+
             const uint8_t* miss_src[1024];
             uint8_t* miss_dst[1024];
             int64_t miss_id[1024];
@@ -115,11 +288,12 @@ struct AsyncPleState {
             if (num_miss > 0) {
                 if (num_miss >= 2) {
                     for (int m = 0; m < num_miss; ++m) {
-                        uintptr_t page_addr = reinterpret_cast<uintptr_t>(miss_src[m]) & ~4095ULL;
-                        madvise(reinterpret_cast<void*>(page_addr), 4096, MADV_WILLNEED);
+                        uintptr_t p = reinterpret_cast<uintptr_t>(miss_src[m]);
+                        uintptr_t pg = p & ~4095ULL;
+                        size_t len = ((p + kFastRowBytes - 1) & ~4095ULL) - pg + 4096ULL;
+                        madvise(reinterpret_cast<void*>(pg), len, MADV_WILLNEED);
                     }
                 }
-                const int64_t t0 = now_ns();
                 for (int m = 0; m < num_miss; ++m) {
                     const int64_t id = miss_id[m];
                     const uint64_t tag = static_cast<uint64_t>(id) + 1ULL;
@@ -128,12 +302,6 @@ struct AsyncPleState {
                     std::memcpy(slot.data, miss_src[m], kFastRowBytes);
                     slot.tag = tag;
                     std::memcpy(miss_dst[m], slot.data, kFastRowBytes);
-                }
-                const int64_t dt_ns = now_ns() - t0;
-                if (dt_ns > 150000) {
-                    if (cold_streak < 8) ++cold_streak;
-                } else {
-                    cold_streak = 0;
                 }
             }
             return 0;
@@ -182,7 +350,15 @@ struct AsyncPleState {
     void shutdown() {
         if (!initialized) return;
         stop_flag.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(cold_mu);
+            cold_cv.notify_all();
+        }
         if (worker.joinable()) worker.join();
+        for (auto& t : cold_workers) {
+            if (t.joinable()) t.join();
+        }
+        cold_workers.clear();
         if (cache) { std::free(cache); cache = nullptr; }
         if (h_ctrl) { cudaFreeHost(h_ctrl); h_ctrl = nullptr; d_ctrl = nullptr; }
         if (h_ids) { cudaFreeHost(h_ids); h_ids = nullptr; d_ids = nullptr; }
@@ -274,7 +450,9 @@ void init_async_ple(
     int64_t shard_size,
     int64_t org_vocab_size,
     int64_t row_bytes,
-    int64_t max_ids
+    int64_t max_ids,
+    c10::optional<torch::Tensor> shard_fds_opt = c10::nullopt,
+    c10::optional<torch::Tensor> shard_bases_opt = c10::nullopt
 ) {
     TORCH_CHECK(shard_addrs_cpu.device().is_cpu() && shard_addrs_cpu.dtype() == torch::kInt64);
     TORCH_CHECK(row_bytes > 0 && (row_bytes % 16) == 0, "row_bytes must be multiple of 16");
@@ -285,11 +463,39 @@ void init_async_ple(
     auto acc = shard_addrs_cpu.contiguous();
     int64_t n = acc.numel();
     g_state.shard_addrs.assign(acc.data_ptr<int64_t>(), acc.data_ptr<int64_t>() + n);
+    g_state.shard_fds.clear();
+    g_state.shard_bases.clear();
+    g_state.use_nowait_pread = false;
+    if (shard_fds_opt.has_value() && shard_bases_opt.has_value()) {
+        auto fds_c = shard_fds_opt.value().contiguous();
+        auto bases_c = shard_bases_opt.value().contiguous();
+        TORCH_CHECK(fds_c.device().is_cpu() && fds_c.dtype() == torch::kInt64 && fds_c.numel() == n);
+        TORCH_CHECK(bases_c.device().is_cpu() && bases_c.dtype() == torch::kInt64 && bases_c.numel() == n);
+        g_state.shard_fds.resize(static_cast<size_t>(n));
+        g_state.shard_bases.resize(static_cast<size_t>(n));
+        const int64_t* fptr = fds_c.data_ptr<int64_t>();
+        const int64_t* bptr = bases_c.data_ptr<int64_t>();
+        std::vector<int> seen_fds;
+        for (int64_t i = 0; i < n; ++i) {
+            int fd = static_cast<int>(fptr[i]);
+            g_state.shard_fds[static_cast<size_t>(i)] = fd;
+            g_state.shard_bases[static_cast<size_t>(i)] = static_cast<uint64_t>(bptr[i]);
+            bool seen = false;
+            for (int sf : seen_fds) {
+                if (sf == fd) { seen = true; break; }
+            }
+            if (!seen && fd >= 0) {
+                posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+                seen_fds.push_back(fd);
+            }
+        }
+        const char* env_nw = std::getenv("VLLM_SM75_ASYNC_PLE_NOWAIT");
+        g_state.use_nowait_pread = (env_nw == nullptr || env_nw[0] != '0');
+    }
     g_state.shard_size = shard_size;
     g_state.org_vocab_size = org_vocab_size;
     g_state.row_bytes = row_bytes;
     g_state.max_ids = max_ids;
-    g_state.cold_streak = 0;
 
     g_state.cache = static_cast<CacheSlot*>(std::calloc(kCacheSlots, sizeof(CacheSlot)));
     TORCH_CHECK(g_state.cache != nullptr, "Failed to allocate PLE hot-row cache");
@@ -311,6 +517,15 @@ void init_async_ple(
     TORCH_CHECK(cudaMemset(g_state.d_pending, 0, sizeof(int32_t)) == cudaSuccess);
 
     g_state.stop_flag.store(false, std::memory_order_relaxed);
+    int n_cold_thr = 10;
+    if (const char* env_ct = std::getenv("VLLM_SM75_ASYNC_PLE_COLD_THREADS")) {
+        n_cold_thr = std::max(0, std::min(16, std::atoi(env_ct)));
+    }
+    g_state.cold_workers.clear();
+    g_state.cold_workers.reserve(static_cast<size_t>(n_cold_thr));
+    for (int i = 0; i < n_cold_thr; ++i) {
+        g_state.cold_workers.emplace_back(&AsyncPleState::cold_worker_loop, &g_state);
+    }
     g_state.worker = std::thread(&AsyncPleState::worker_loop, &g_state);
     g_state.initialized = true;
 }
@@ -571,33 +786,6 @@ void prepare_and_trigger_ple(
     );
 }
 
-void prepare_and_hash_test(
-    torch::Tensor input_ids,
-    torch::Tensor in_qsl,
-    torch::Tensor idx_mapping,
-    torch::Tensor num_computed,
-    torch::Tensor all_token_ids,
-    torch::Tensor ple_qsl,
-    torch::Tensor ngram_ctx,
-    torch::Tensor multipliers,
-    torch::Tensor sizes,
-    torch::Tensor offsets,
-    int64_t num_reqs,
-    int64_t num_reqs_padded,
-    int64_t eos_token_id,
-    int64_t heads_per_ngram,
-    torch::Tensor out_ids
-) {
-    TORCH_CHECK(out_ids.is_cuda() && out_ids.is_contiguous() && out_ids.dtype() == torch::kInt64);
-    TORCH_CHECK(out_ids.numel() >= input_ids.numel() * ngram_ctx.size(1) * heads_per_ngram);
-    launch_prepare_and_trigger_impl(
-        input_ids, in_qsl, idx_mapping, num_computed, all_token_ids,
-        ple_qsl, ngram_ctx, multipliers, sizes, offsets,
-        num_reqs, num_reqs_padded, eos_token_id, heads_per_ngram,
-        out_ids.data_ptr<int64_t>(), false
-    );
-}
-
 void trigger_async_ple(torch::Tensor ids_gpu) {
     TORCH_CHECK(g_state.initialized, "Async PLE not initialized");
     auto ids_c = ids_gpu.contiguous();
@@ -638,9 +826,15 @@ void shutdown_async_ple() {
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("init", &init_async_ple, "Initialize zero-sync GPU-triggered async PLE worker");
+    m.def("init", &init_async_ple, "Initialize zero-sync GPU-triggered async PLE worker",
+          py::arg("shard_addrs_cpu"),
+          py::arg("shard_size"),
+          py::arg("org_vocab_size"),
+          py::arg("row_bytes"),
+          py::arg("max_ids"),
+          py::arg("shard_fds_cpu") = py::none(),
+          py::arg("shard_bases_cpu") = py::none());
     m.def("prepare_and_trigger", &prepare_and_trigger_ple, "Fused 1-kernel PLE query_start_loc + ngram_context + ngram_ids + async worker trigger");
-    m.def("prepare_and_hash_test", &prepare_and_hash_test, "Unit-test entrypoint for fused PLE prepare+hash");
     m.def("trigger", &trigger_async_ple, "Trigger async PLE gather from GPU stream with zero CPU sync");
     m.def("wait_and_copy", &wait_and_copy_ple, "Wait for async PLE completion and copy into staging (CUDA-graph safe)");
     m.def("shutdown", &shutdown_async_ple, "Shutdown async PLE worker");

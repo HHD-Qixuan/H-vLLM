@@ -111,7 +111,9 @@ __global__ void __launch_bounds__(NWARPS * 32) sm75_gdn_decode_fused_kernel(
     bool cu_is_i64,
     bool idx_is_i64,
     bool acc_is_i64,
-    bool nw_is_fp32
+    bool nw_is_fp32,
+    const int32_t* __restrict__ active_m_ptr = nullptr,
+    int active_m_len = 0
 ) {
     constexpr int BV = ROWS_PER_WARP * NWARPS;
     constexpr int NUM_V_TILES = 128 / BV;
@@ -122,7 +124,11 @@ __global__ void __launch_bounds__(NWARPS * 32) sm75_gdn_decode_fused_kernel(
 
     const int64_t bos = load_idx(cu_seqlens, i_n, cu_is_i64);
     const int64_t eos = load_idx(cu_seqlens, i_n + 1, cu_is_i64);
-    const int T = static_cast<int>(eos - bos);
+    int T = static_cast<int>(eos - bos);
+    if (active_m_ptr != nullptr && i_n < active_m_len) {
+        const int am = active_m_ptr[i_n];
+        if (am > 0 && am < T) T = am;
+    }
     if (T <= 0) return;
 
     const int64_t init_t = (num_accepted != nullptr) ? (load_idx(num_accepted, i_n, acc_is_i64) - 1) : 0;
@@ -346,7 +352,8 @@ void sm75_gdn_decode_fused_launch(
     bool is_sigmoid_gate,
     c10::optional<torch::Tensor> sq_ws_opt,
     c10::optional<torch::Tensor> tile_done_opt,
-    int64_t cfg_mode = 7
+    int64_t cfg_mode = 7,
+    c10::optional<torch::Tensor> active_m_opt = c10::nullopt
 ) {
     const c10::cuda::CUDAGuard device_guard(q.device());
     const int N = static_cast<int>(cu_seqlens.numel() - 1);
@@ -380,6 +387,8 @@ void sm75_gdn_decode_fused_launch(
     half* out_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
     float* sq_ptr = (fuse_norm && sq_ws_opt.has_value()) ? sq_ws_opt->data_ptr<float>() : nullptr;
     int32_t* td_ptr = (fuse_norm && tile_done_opt.has_value()) ? tile_done_opt->data_ptr<int32_t>() : nullptr;
+    const int32_t* am_ptr = (active_m_opt.has_value() && active_m_opt->defined()) ? active_m_opt->data_ptr<int32_t>() : nullptr;
+    const int am_len = (am_ptr != nullptr) ? static_cast<int>(active_m_opt->numel()) : 0;
 
 #define LAUNCH_GDN_CFG(RPW, NW, CS, FN, SG, D32) \
     sm75_gdn_decode_fused_kernel<RPW, NW, CS, FN, SG, D32><<<dim3(128 / ((RPW) * (NW)), static_cast<unsigned int>(HV), static_cast<unsigned int>(N)), (NW) * 32, 0, stream>>>( \
@@ -388,7 +397,7 @@ void sm75_gdn_decode_fused_launch(
         stride_q_t, stride_k_t, stride_v_t, stride_a_t, stride_b_t, stride_z_t, \
         stride_state_slot, stride_idx_seq, static_cast<int>(H), static_cast<int>(HV), \
         static_cast<float>(scale), static_cast<float>(beta), static_cast<float>(threshold), \
-        static_cast<float>(eps), cu_is_i64, idx_is_i64, acc_is_i64, nw_is_fp32)
+        static_cast<float>(eps), cu_is_i64, idx_is_i64, acc_is_i64, nw_is_fp32, am_ptr, am_len)
 
 #define DISP_GDN(RPW, NW, CS) \
     if (!fuse_norm) { \
@@ -824,6 +833,8 @@ void sm75_gdn_decode_conv1d_fused_launch(
 
 }  // namespace
 
+#include "gdn_deferred_commit.cuh"
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sm75_gdn_decode_fused", &sm75_gdn_decode_fused_launch,
           py::arg("A_log"), py::arg("dt_bias"), py::arg("q"), py::arg("k"), py::arg("v"),
@@ -835,7 +846,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("z") = c10::nullopt, py::arg("stride_z_t") = 0,
           py::arg("norm_w") = c10::nullopt, py::arg("eps") = 1e-6,
           py::arg("is_sigmoid_gate") = false, py::arg("sq_ws") = c10::nullopt,
-          py::arg("tile_done") = c10::nullopt, py::arg("cfg_mode") = 7);
+          py::arg("tile_done") = c10::nullopt, py::arg("cfg_mode") = 7,
+          py::arg("active_m") = c10::nullopt);
     m.def("sm75_gdn_decode_conv1d_fused", &sm75_gdn_decode_conv1d_fused_launch,
           py::arg("A_log"), py::arg("dt_bias"), py::arg("mixed_qkv"),
           py::arg("conv_w"), py::arg("conv_bias"), py::arg("conv_state"),
@@ -845,4 +857,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("H"), py::arg("HV"), py::arg("scale"), py::arg("beta"),
           py::arg("threshold"), py::arg("eps"), py::arg("is_sigmoid_gate"),
           py::arg("cfg_mode") = 2);
+    m.def("sm75_gdn_decode_deferred_fwd", &sm75_gdn_decode_deferred_fwd_launch,
+          py::arg("A_log"), py::arg("dt_bias"), py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("a"), py::arg("b"), py::arg("ssm_state"), py::arg("cu_seqlens"),
+          py::arg("ssm_state_idx"), py::arg("num_accepted"), py::arg("out"),
+          py::arg("stash_k"), py::arg("stash_v"), py::arg("stash_decay"), py::arg("stash_beta"),
+          py::arg("stash_init"), py::arg("stash_final"), py::arg("stash_bos"), py::arg("stash_T"),
+          py::arg("stash_armed"), py::arg("record_meta"),
+          py::arg("stride_q_t"), py::arg("stride_k_t"), py::arg("stride_v_t"),
+          py::arg("stride_a_t"), py::arg("stride_b_t"), py::arg("H"), py::arg("HV"),
+          py::arg("scale"), py::arg("beta"), py::arg("threshold"),
+          py::arg("z") = c10::nullopt, py::arg("stride_z_t") = 0,
+          py::arg("norm_w") = c10::nullopt, py::arg("eps") = 1e-6,
+          py::arg("is_sigmoid_gate") = false, py::arg("sq_ws") = c10::nullopt,
+          py::arg("tile_done") = c10::nullopt, py::arg("active_m") = c10::nullopt,
+          py::arg("cfg_mode") = 0);
+    m.def("sm75_gdn_deferred_commit_all_layers", &sm75_gdn_deferred_commit_all_layers_launch,
+          py::arg("ssm_state_ptrs"), py::arg("stride_state_slot"),
+          py::arg("stash_k_all"), py::arg("stash_v_all"),
+          py::arg("stash_decay_all"), py::arg("stash_beta_all"),
+          py::arg("stash_init"), py::arg("stash_final"),
+          py::arg("stash_bos"), py::arg("stash_T"),
+          py::arg("stash_armed"), py::arg("new_num_accepted"),
+          py::arg("num_reqs"), py::arg("H"), py::arg("HV"),
+          py::arg("pre_computed") = c10::nullopt,
+          py::arg("idx_mapping") = c10::nullopt,
+          py::arg("mamba_block_size") = 0);
 }

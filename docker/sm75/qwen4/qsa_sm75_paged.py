@@ -2,12 +2,45 @@
 """Dispatch cghgoe's SM75 paged QSA kernel from GitHub issue #279."""
 
 from functools import lru_cache
+import os
 
 import torch
 
+from vllm.hvllm.arch_caps import load_hvllm_extension
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+_HVLLM_QSA_MQ_ENABLED = os.environ.get("VLLM_HVLLM_QSA_MQ", "1") != "0"
+# Microbench L2-cold E2E (2080 Ti, FP8 E4M3, 80% overlap):
+#   M=8:  old=0.082ms vs mq=0.096ms (half-wave 32 CTAs + union overhead) -> keep old
+#   M=16: old=0.131ms -> mq=0.109ms (1.21x, -0.23ms/10L)
+#   M=24: old=0.184ms -> mq=0.141ms (1.30x, -0.43ms/10L)
+#   M=32: old=0.238ms -> mq=0.156ms (1.53x, -0.82ms/10L)
+_HVLLM_QSA_MQ_MIN_ROWS = int(os.environ.get("VLLM_HVLLM_QSA_MQ_MIN_ROWS", "12"))
+_MQ_WS_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_MQ_MAX_GROUPS = 16
+_MQ_MAX_UNION_BLKS = 2056
+
+
+@lru_cache(maxsize=1)
+def _load_mq_extension():
+    if not _HVLLM_QSA_MQ_ENABLED:
+        return None
+    return load_hvllm_extension("hvllm_qsa_attn_ext", __file__, env_var="VLLM_HVLLM_QSA_MQ")
+
+
+def _ensure_mq_ws(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    ws = _MQ_WS_CACHE.get(device)
+    if ws is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        uk = torch.empty((_MQ_MAX_GROUPS, _MQ_MAX_UNION_BLKS), dtype=torch.int32, device=device)
+        um = torch.empty((_MQ_MAX_GROUPS, _MQ_MAX_UNION_BLKS), dtype=torch.int16, device=device)
+        gn = torch.empty((_MQ_MAX_GROUPS,), dtype=torch.int32, device=device)
+        ws = (uk, um, gn)
+        _MQ_WS_CACHE[device] = ws
+    return ws
 
 
 @lru_cache(maxsize=1)
@@ -45,6 +78,93 @@ def warmup_paged_wmma(device: torch.device) -> bool:
     _FP8_LUT_CACHE[device] = _build_fp8_lut(device, nvfp4=False)
     _NVFP4_LUT_CACHE[device] = _build_fp8_lut(device, nvfp4=True)
     _EMPTY_LUT_CACHE[device] = torch.empty(0, dtype=torch.float16, device=device)
+    if _load_mq_extension() is not None:
+        _ensure_mq_ws(device)
+    return True
+
+
+def launch_paged_mq_wmma(
+    query,
+    key_cache,
+    value_cache,
+    indices,
+    block_table,
+    token_to_req,
+    partial_output,
+    partial_lse,
+    output,
+    output_gate,
+    softmax_scale,
+    output_scale,
+    num_splits,
+    return_lse,
+):
+    if not _HVLLM_QSA_MQ_ENABLED:
+        return False
+    num_rows = int(query.shape[0])
+    if num_rows < _HVLLM_QSA_MQ_MIN_ROWS or num_rows > _MQ_MAX_GROUPS * 4:
+        return False
+    if query.dtype != torch.float16 or int(query.shape[2]) != 256:
+        return False
+    group_size = int(query.shape[1]) // int(key_cache.shape[2])
+    if group_size < 1 or group_size > 8:
+        return False
+    if key_cache.dtype not in (torch.uint8, torch.float16):
+        return False
+    if key_cache.dtype == torch.uint8 and int(key_cache.shape[-1]) != 256:
+        return False
+    if value_cache.dtype != key_cache.dtype or value_cache.shape != key_cache.shape:
+        return False
+    selection_width = int(indices.shape[1]) - 1
+    if selection_width < 1 or selection_width > 2052:
+        return False
+    if int(block_table.shape[0]) > 1024:
+        return False
+    if int(block_table.shape[1]) * int(key_cache.shape[1]) > (1 << 24):
+        return False
+    if int(key_cache.shape[1]) % 4 != 0:
+        return False
+    if num_splits < 1:
+        return False
+    for cache in (key_cache, value_cache):
+        if cache.data_ptr() % 16 or any(
+            stride * cache.element_size() % 16 for stride in cache.stride()[:3]
+        ):
+            return False
+    ext = _load_mq_extension()
+    if ext is None:
+        return False
+    ws = _ensure_mq_ws(query.device)
+    if ws is None:
+        return False
+    capturing = torch.cuda.is_current_stream_capturing()
+    if key_cache.dtype == torch.uint8:
+        lut = _FP8_LUT_CACHE.get(query.device)
+        if lut is None:
+            if capturing:
+                return False
+            lut = _build_fp8_lut(query.device, nvfp4=False)
+            _FP8_LUT_CACHE[query.device] = lut
+    else:
+        lut = _EMPTY_LUT_CACHE.get(query.device)
+        if lut is None:
+            if capturing:
+                return False
+            lut = query.new_empty(0)
+            _EMPTY_LUT_CACHE[query.device] = lut
+    uk, um, gn = ws
+    ext.qsa_mq_paged_attn_launch(
+        query, key_cache, value_cache, indices, block_table, token_to_req,
+        partial_output, partial_lse, output, output_gate,
+        uk, um, gn, lut,
+        float(softmax_scale), float(output_scale), int(num_splits), bool(return_lse),
+    )
+    logger.info_once(
+        "Phase 8 Multi-Query Shared-KV Paged QSA (Q_TILE=4) ACTIVE (%s, rows=%d, splits=%d).",
+        "CUDA graph capture" if capturing else "eager",
+        num_rows,
+        num_splits,
+    )
     return True
 
 

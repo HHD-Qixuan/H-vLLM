@@ -14,7 +14,7 @@ namespace {
 using namespace nvcuda;
 
 template <int MAX_Q_TILES>
-__global__ __launch_bounds__(64, MAX_Q_TILES == 1 ? 4 : 3)
+__global__ __launch_bounds__(64, MAX_Q_TILES == 1 ? 4 : (MAX_Q_TILES == 2 ? 3 : 2))
 void qsa_indexer_decode_wmma_kernel(
     const half* __restrict__ q,
     const half* __restrict__ k_cache,
@@ -30,13 +30,23 @@ void qsa_indexer_decode_wmma_kernel(
     int page_size,
     int page_table_width,
     int num_phys_blocks,
-    int dql) {
+    int dql,
+    const int32_t* __restrict__ active_m_ptr = nullptr,
+    int active_m_len = 0) {
     __shared__ alignas(32) half Q_smem[MAX_Q_TILES * 16][136];
     __shared__ alignas(32) half K_smem[32][136];
     __shared__ alignas(32) float S_smem[2][16][20];
     __shared__ int32_t vis_smem[MAX_Q_TILES * 4];
 
     const int req = static_cast<int>(blockIdx.x);
+    const int q_base_off = static_cast<int>(blockIdx.z) * (MAX_Q_TILES * 4);
+    const int dql_eff_total = (active_m_ptr != nullptr && req < active_m_len)
+        ? max(1, min(dql, active_m_ptr[req]))
+        : dql;
+    const int dql_eff = max(0, min(MAX_Q_TILES * 4, dql_eff_total - q_base_off));
+    if (dql_eff == 0) {
+        return;
+    }
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -46,15 +56,15 @@ void qsa_indexer_decode_wmma_kernel(
     const int m_in_warp = lane & 15;
 
     const int num_columns = page_table_width * page_size;
-    if (tid < dql) {
-        vis_smem[tid] = visible_blocks[req * dql + tid];
+    if (tid < dql_eff) {
+        vis_smem[tid] = visible_blocks[req * dql + q_base_off + tid];
     }
     __syncthreads();
 
     int max_vis = 0;
 #pragma unroll
     for (int i = 0; i < MAX_Q_TILES * 4; ++i) {
-        if (i < dql) {
+        if (i < dql_eff) {
             const int v = vis_smem[i];
             if (v > max_vis) {
                 max_vis = v;
@@ -67,14 +77,14 @@ void qsa_indexer_decode_wmma_kernel(
         return;
     }
 
-    // Load all query heads [MAX_Q_TILES * 16, 128] once per CTA using half2 (64 pairs/row).
+    // Load all active query heads [MAX_Q_TILES * 16, 128] once per CTA using half2 (64 pairs/row).
     const int q_total_rows = MAX_Q_TILES * 16;
-    const int q_base_row = req * dql;
+    const int q_base_row = req * dql + q_base_off;
     for (int r = 0; r < q_total_rows; ++r) {
         const int d = r >> 2;
         const int h = r & 3;
         half2 val = __halves2half2(__float2half(0.0f), __float2half(0.0f));
-        if (d < dql) {
+        if (d < dql_eff) {
             const int64_t q_off =
                 static_cast<int64_t>(q_base_row + d) * stride_q_row +
                 static_cast<int64_t>(h) * stride_q_head +
@@ -117,7 +127,7 @@ void qsa_indexer_decode_wmma_kernel(
         // Compute K_tile (32 x 128) @ Q^T (128 x (dql*4)), warp w computes keys [w*16, w*16+16).
 #pragma unroll
         for (int qt = 0; qt < MAX_Q_TILES; ++qt) {
-            if (qt * 4 >= dql) {
+            if (qt * 4 >= dql_eff) {
                 break;
             }
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
@@ -138,13 +148,13 @@ void qsa_indexer_decode_wmma_kernel(
             for (int pair = 0; pair < 2; ++pair) {
                 const int q_d_local = pair * 2 + half_warp;
                 const int d = qt * 4 + q_d_local;
-                if (d < dql && col < vis_smem[d] && col < num_columns) {
+                if (d < dql_eff && col < vis_smem[d] && col < num_columns) {
                     const int n0 = q_d_local * 4;
                     const float s0 = fmaxf(S_smem[warp][m_in_warp][n0 + 0], 0.0f);
                     const float s1 = fmaxf(S_smem[warp][m_in_warp][n0 + 1], 0.0f);
                     const float s2 = fmaxf(S_smem[warp][m_in_warp][n0 + 2], 0.0f);
                     const float s3 = fmaxf(S_smem[warp][m_in_warp][n0 + 3], 0.0f);
-                    logits[static_cast<int64_t>(req * dql + d) * stride_logits_row + col] =
+                    logits[static_cast<int64_t>(req * dql + q_base_off + d) * stride_logits_row + col] =
                         (s0 + s1) + (s2 + s3);
                 }
             }
@@ -165,6 +175,10 @@ void configure_carveout() {
         qsa_indexer_decode_wmma_kernel<2>,
         cudaFuncAttributePreferredSharedMemoryCarveout,
         cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(
+        qsa_indexer_decode_wmma_kernel<4>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared);
     // Ignore error on GPUs/drivers that disallow carveout hints; reset sticky error if any.
     (void)cudaGetLastError();
 }
@@ -176,7 +190,8 @@ void qsa_indexer_wmma_launch(
     const torch::Tensor& visible_blocks,
     torch::Tensor logits,
     int64_t decode_query_len,
-    int64_t grid_y) {
+    int64_t grid_y,
+    c10::optional<torch::Tensor> active_m_opt = c10::nullopt) {
     TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.scalar_type() == at::kHalf,
                 "q must be CUDA FP16 [rows, 4, 128]");
     TORCH_CHECK(q.size(1) == 4 && q.size(2) == 128 && q.stride(2) == 1 &&
@@ -198,8 +213,8 @@ void qsa_indexer_wmma_launch(
     TORCH_CHECK(logits.is_cuda() && logits.dim() == 2 &&
                 logits.scalar_type() == at::kFloat && logits.stride(1) == 1,
                 "logits must be CUDA float32 [rows, cols]");
-    TORCH_CHECK(decode_query_len >= 1 && decode_query_len <= 8,
-                "decode_query_len must be in [1, 8]");
+    TORCH_CHECK(decode_query_len >= 1 && decode_query_len <= 32,
+                "decode_query_len must be in [1, 32]");
 
     const int num_reqs = static_cast<int>(page_table.size(0));
     const int dql = static_cast<int>(decode_query_len);
@@ -212,28 +227,40 @@ void qsa_indexer_wmma_launch(
 
     const c10::cuda::CUDAGuard guard(q.device());
     const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
-    const dim3 grid(static_cast<unsigned>(num_reqs), static_cast<unsigned>(grid_y), 1u);
 
     const half* q_ptr = reinterpret_cast<const half*>(q.data_ptr<at::Half>());
     const half* k_ptr = reinterpret_cast<const half*>(k_cache.data_ptr<at::Half>());
     const int32_t* pt_ptr = page_table.data_ptr<int32_t>();
     const int32_t* vis_ptr = visible_blocks.data_ptr<int32_t>();
     float* out_ptr = logits.data_ptr<float>();
+    const int32_t* am_ptr = (active_m_opt.has_value() && active_m_opt->defined()) ? active_m_opt->data_ptr<int32_t>() : nullptr;
+    const int am_len = (am_ptr != nullptr) ? static_cast<int>(active_m_opt->numel()) : 0;
 
     if (dql <= 4) {
+        const dim3 grid(static_cast<unsigned>(num_reqs), static_cast<unsigned>(grid_y), 1u);
         qsa_indexer_decode_wmma_kernel<1><<<grid, 64, 0, stream>>>(
             q_ptr, k_ptr, pt_ptr, vis_ptr, out_ptr,
             q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),
             page_table.stride(0), logits.stride(0),
             static_cast<int>(k_cache.size(1)), static_cast<int>(page_table.size(1)),
-            static_cast<int>(k_cache.size(0)), dql);
-    } else {
+            static_cast<int>(k_cache.size(0)), dql, am_ptr, am_len);
+    } else if (dql <= 8) {
+        const dim3 grid(static_cast<unsigned>(num_reqs), static_cast<unsigned>(grid_y), 1u);
         qsa_indexer_decode_wmma_kernel<2><<<grid, 64, 0, stream>>>(
             q_ptr, k_ptr, pt_ptr, vis_ptr, out_ptr,
             q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),
             page_table.stride(0), logits.stride(0),
             static_cast<int>(k_cache.size(1)), static_cast<int>(page_table.size(1)),
-            static_cast<int>(k_cache.size(0)), dql);
+            static_cast<int>(k_cache.size(0)), dql, am_ptr, am_len);
+    } else {
+        const unsigned grid_z = static_cast<unsigned>((dql + 15) / 16);
+        const dim3 grid(static_cast<unsigned>(num_reqs), static_cast<unsigned>(grid_y), grid_z);
+        qsa_indexer_decode_wmma_kernel<4><<<grid, 64, 0, stream>>>(
+            q_ptr, k_ptr, pt_ptr, vis_ptr, out_ptr,
+            q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),
+            page_table.stride(0), logits.stride(0),
+            static_cast<int>(k_cache.size(1)), static_cast<int>(page_table.size(1)),
+            static_cast<int>(k_cache.size(0)), dql, am_ptr, am_len);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -247,5 +274,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "SM75 WMMA QSA paged indexer decode kernel",
           py::arg("q"), py::arg("k_cache"), py::arg("page_table"),
           py::arg("visible_blocks"), py::arg("logits"),
-          py::arg("decode_query_len"), py::arg("grid_y"));
+          py::arg("decode_query_len"), py::arg("grid_y"),
+          py::arg("active_m") = c10::nullopt);
 }

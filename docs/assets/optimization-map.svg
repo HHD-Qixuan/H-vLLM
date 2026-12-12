@@ -1,0 +1,249 @@
+<svg viewBox="0 0 1280 986" width="1280" height="986" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="H-vLLM 严格无损推理五轴优化关系图">
+  <style>
+    text { font-family: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#64748b" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1280" height="986" fill="#ffffff" />
+  <text x="30" y="34" font-size="19" font-weight="700" fill="#1e293b">H-vLLM · 严格无损推理五轴优化关系图（v0.3.5-post4-opt5）</text>
+  <text x="30" y="56" font-size="13" fill="#64748b">横向 5 轴正交相乘（×）；轴内互补叠加（+）；底部为当前硬件/模型边界下暂未采用的方案。数据基于双 RTX 2080 Ti 22GB（250 W）实测。</text>
+  <text x="30" y="77" font-size="12" fill="#64748b">质量第一原则：零 --use_fast_math，不改原版权重分布；多架构编译 7.5;8.6;8.9，自复现短程 KL 0.000e+00，对上游 Top-1 一致率 97.31%。</text>
+  <rect x="30" y="92" width="20" height="14" rx="2" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.4" />
+  <text x="56" y="103" font-size="12" fill="#334155">已落地并 250W 验收</text>
+  <rect x="220" y="92" width="20" height="14" rx="2" fill="#f0f6ff" stroke="#7aa2d4" stroke-width="1.4" stroke-dasharray="5 3" />
+  <text x="246" y="103" font-size="12" fill="#334155">待优化清单 · 免训练</text>
+  <rect x="398" y="92" width="20" height="14" rx="2" fill="#fef7eb" stroke="#d4a664" stroke-width="1.4" stroke-dasharray="5 3" />
+  <text x="424" y="103" font-size="12" fill="#334155">待优化清单 · 需训练</text>
+  <rect x="576" y="92" width="20" height="14" rx="2" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4" stroke-dasharray="3 3" />
+  <text x="602" y="103" font-size="12" fill="#334155">当前机器/模型暂未采用</text>
+  <line x1="30" y1="118" x2="1250" y2="118" stroke="#e2e8f0" stroke-width="1" />
+  <rect x="90" y="130" width="1100" height="44" rx="5" fill="#f1f8f3" stroke="#79ae88" stroke-width="1.5" />
+  <text x="640" y="149" text-anchor="middle" font-size="14" font-weight="700" fill="#1e3a28">v0.3.5-post4-opt5 250W 实测成绩（Qwen4-35B-A3B-NVFP4 · 2x 2080 Ti 22GB）</text>
+  <text x="640" y="167" text-anchor="middle" font-size="12" fill="#4b6352">无草稿 C=1: 180.29 (2.03x) | DFlash2 C=1: S32K 768 · JSON/编辑 735–741 · 代码 496 | C=4: T0 JSON 1504 (稳态 1662) · T1.0 JSON 1419 (稳态 1586) · 4K并发 1031</text>
+  <line x1="144" y1="190" x2="1136" y2="190" stroke="#94a3b8" stroke-width="1.3" />
+  <line x1="144" y1="190" x2="144" y2="206" stroke="#94a3b8" stroke-width="1.3" />
+  <line x1="392" y1="190" x2="392" y2="206" stroke="#94a3b8" stroke-width="1.3" />
+  <line x1="640" y1="190" x2="640" y2="206" stroke="#94a3b8" stroke-width="1.3" />
+  <line x1="888" y1="190" x2="888" y2="206" stroke="#94a3b8" stroke-width="1.3" />
+  <line x1="1136" y1="190" x2="1136" y2="206" stroke="#94a3b8" stroke-width="1.3" />
+  <line x1="640" y1="190" x2="640" y2="177" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)" />
+  <rect x="30" y="206" width="228" height="56" rx="5" fill="#edf4fc" stroke="#85aad8" stroke-width="1.5" />
+  <text x="144" y="229" text-anchor="middle" font-size="14" font-weight="700" fill="#1e3a5f">轴 1 · 少读字节（1/D）</text>
+  <text x="144" y="249" text-anchor="middle" font-size="11.8" fill="#4a6482">缩分母：每步少搬权重与词表</text>
+  <line x1="258" y1="234" x2="278" y2="234" stroke="#64748b" stroke-width="1.5" />
+  <circle cx="268" cy="234" r="10" fill="#ffffff" stroke="#475569" stroke-width="1.5" />
+  <text x="268" y="239" text-anchor="middle" font-size="14" font-weight="700" fill="#334155">×</text>
+  <rect x="278" y="206" width="228" height="56" rx="5" fill="#ecf7f5" stroke="#7cbab0" stroke-width="1.5" />
+  <text x="392" y="229" text-anchor="middle" font-size="14" font-weight="700" fill="#1e4640">轴 2 · 单卡带宽利用率</text>
+  <text x="392" y="249" text-anchor="middle" font-size="11.8" fill="#476b65">提效率：融合算子与消除同步空泡</text>
+  <line x1="506" y1="234" x2="526" y2="234" stroke="#64748b" stroke-width="1.5" />
+  <circle cx="516" cy="234" r="10" fill="#ffffff" stroke="#475569" stroke-width="1.5" />
+  <text x="516" y="239" text-anchor="middle" font-size="14" font-weight="700" fill="#334155">×</text>
+  <rect x="526" y="206" width="228" height="56" rx="5" fill="#f3f1fc" stroke="#a294d8" stroke-width="1.5" />
+  <text x="640" y="229" text-anchor="middle" font-size="14" font-weight="700" fill="#362a66">轴 3 · 多卡通信隐藏</text>
+  <text x="640" y="249" text-anchor="middle" font-size="11.8" fill="#5d5285">去等待：跨卡直推与看门狗保底</text>
+  <line x1="754" y1="234" x2="774" y2="234" stroke="#64748b" stroke-width="1.5" />
+  <circle cx="764" cy="234" r="10" fill="#ffffff" stroke="#475569" stroke-width="1.5" />
+  <text x="764" y="239" text-anchor="middle" font-size="14" font-weight="700" fill="#334155">×</text>
+  <rect x="774" y="206" width="228" height="56" rx="5" fill="#fdf6e9" stroke="#d4a664" stroke-width="1.5" />
+  <text x="888" y="229" text-anchor="middle" font-size="14" font-weight="700" fill="#593c14">轴 4 · 单步多词产出（AL）</text>
+  <text x="888" y="249" text-anchor="middle" font-size="11.8" fill="#7a5e34">提产出：投机块验证与动态深度</text>
+  <line x1="1002" y1="234" x2="1022" y2="234" stroke="#64748b" stroke-width="1.5" />
+  <circle cx="1012" cy="234" r="10" fill="#ffffff" stroke="#475569" stroke-width="1.5" />
+  <text x="1012" y="239" text-anchor="middle" font-size="14" font-weight="700" fill="#334155">×</text>
+  <rect x="1022" y="206" width="228" height="56" rx="5" fill="#f3f4f6" stroke="#9aa3b2" stroke-width="1.5" />
+  <text x="1136" y="229" text-anchor="middle" font-size="14" font-weight="700" fill="#334155">轴 5 · CPU 异步与底座</text>
+  <text x="1136" y="249" text-anchor="middle" font-size="11.8" fill="#5b6675">后台查表 · 多架构 · 可插拔扩展</text>
+  <line x1="144" y1="262" x2="144" y2="286" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="30" y="286" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="41" y="305" font-size="13" font-weight="700" fill="#1e3a28">NVFP4 专家 + NF12 稠密</text>
+  <text x="41" y="323" font-size="11.2" fill="#4b6352">加载时在线压 12 bit（0-ULP）</text>
+  <line x1="144" y1="334" x2="144" y2="344" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="30" y="344" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="41" y="363" font-size="13" font-weight="700" fill="#1e3a28">Q4/Q8-MIPS 与 NF12 TopK</text>
+  <text x="41" y="381" font-size="11.2" fill="#4b6352">M=1..32 贪心与 1-Pass 精确 TopK</text>
+  <line x1="144" y1="392" x2="144" y2="402" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="30" y="402" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="41" y="421" font-size="13" font-weight="700" fill="#1e3a28">草稿 W8 MedM V2 + 147k</text>
+  <text x="41" y="439" font-size="11.2" fill="#4b6352">SMEM 复用无冲突 + 读量减半</text>
+  <line x1="144" y1="450" x2="144" y2="478" stroke="#7aa2d4" stroke-width="1.2" />
+  <circle cx="144" cy="464" r="9" fill="#ffffff" stroke="#7aa2d4" stroke-width="1.3" />
+  <text x="144" y="468" text-anchor="middle" font-size="13" font-weight="700" fill="#3a669c">+</text>
+  <rect x="30" y="478" width="228" height="60" rx="4" fill="#f0f6ff" stroke="#7aa2d4" stroke-width="1.3" stroke-dasharray="5 3" />
+  <text x="41" y="497" font-size="13" font-weight="700" fill="#1e3a5f">FP8 量化与 FP16 KV 场景</text>
+  <text x="41" y="515" font-size="11.2" fill="#476487">补齐 FP8 权重与高精度 FP16 KV</text>
+  <text x="41" y="531" font-size="11.2" fill="#476487">含无损 KV 压缩（如 LoomKV）</text>
+  <rect x="227" y="518" width="24" height="15" rx="3" fill="#e3edfa" stroke="#5b86c0" stroke-width="1.1" />
+  <text x="239.0" y="529.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e3a5f">P1</text>
+  <line x1="144" y1="538" x2="144" y2="548" stroke="#b8c7da" stroke-width="1.2" stroke-dasharray="3 3" />
+  <rect x="30" y="548" width="228" height="60" rx="4" fill="#f0f6ff" stroke="#7aa2d4" stroke-width="1.3" stroke-dasharray="5 3" />
+  <text x="41" y="567" font-size="13" font-weight="700" fill="#1e3a5f">ZipServ / DF11 无损编码</text>
+  <text x="41" y="585" font-size="11.2" fill="#476487">BF16 / 30 系+ 上替换 12-bit 权重</text>
+  <text x="41" y="601" font-size="11.2" fill="#476487">适配更高算力带宽比显卡</text>
+  <rect x="227" y="588" width="24" height="15" rx="3" fill="#eef2f7" stroke="#8aa0bc" stroke-width="1.1" />
+  <text x="239.0" y="599.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#3b4f6b">P2</text>
+  <line x1="392" y1="262" x2="392" y2="286" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="278" y="286" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="289" y="305" font-size="13" font-weight="700" fill="#1e3a28">NF12 MedM V2 / V3 并发核</text>
+  <text x="289" y="323" font-size="11.2" fill="#4b6352">高占用 + V3 零 workspace 直推</text>
+  <line x1="392" y1="334" x2="392" y2="344" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="278" y="344" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="289" y="363" font-size="13" font-weight="700" fill="#1e3a28">MoE MedM V2 + 延迟 GDN</text>
+  <text x="289" y="381" font-size="11.2" fill="#4b6352">SMEM 分块 W13/W2 + 30 层合批提交</text>
+  <line x1="392" y1="392" x2="392" y2="402" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="278" y="402" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="289" y="421" font-size="13" font-weight="700" fill="#1e3a28">消除 T>0 5.85ms 同步气泡</text>
+  <text x="289" y="439" font-size="11.2" fill="#4b6352">4 槽 pinned 异步环替代 pageable</text>
+  <line x1="392" y1="450" x2="392" y2="478" stroke="#7aa2d4" stroke-width="1.2" />
+  <circle cx="392" cy="464" r="9" fill="#ffffff" stroke="#7aa2d4" stroke-width="1.3" />
+  <text x="392" y="468" text-anchor="middle" font-size="13" font-weight="700" fill="#3a669c">+</text>
+  <rect x="278" y="478" width="228" height="60" rx="4" fill="#f0f6ff" stroke="#7aa2d4" stroke-width="1.3" stroke-dasharray="5 3" />
+  <text x="289" y="497" font-size="13" font-weight="700" fill="#1e3a5f">2080 Ti Prefill 专项</text>
+  <text x="289" y="515" font-size="11.2" fill="#476487">长上下文分块与 QSA 索引提速</text>
+  <text x="289" y="531" font-size="11.2" fill="#476487">当前保持持平，列为下阶段重点</text>
+  <rect x="475" y="518" width="24" height="15" rx="3" fill="#e3edfa" stroke="#5b86c0" stroke-width="1.1" />
+  <text x="487.0" y="529.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e3a5f">P1</text>
+  <line x1="392" y1="538" x2="392" y2="548" stroke="#b8c7da" stroke-width="1.2" stroke-dasharray="3 3" />
+  <rect x="278" y="548" width="228" height="60" rx="4" fill="#f0f6ff" stroke="#7aa2d4" stroke-width="1.3" stroke-dasharray="5 3" />
+  <text x="289" y="567" font-size="13" font-weight="700" fill="#1e3a5f">RTX 30/40/50 系实机调优</text>
+  <text x="289" y="585" font-size="11.2" fill="#476487">已有 7.5/8.6/8.9 fatbin 底座</text>
+  <text x="289" y="601" font-size="11.2" fill="#476487">补 SM86+ cp.async 与实测校准</text>
+  <rect x="475" y="588" width="24" height="15" rx="3" fill="#e3edfa" stroke="#5b86c0" stroke-width="1.1" />
+  <text x="487.0" y="599.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e3a5f">P1</text>
+  <line x1="640" y1="262" x2="640" y2="286" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="526" y="286" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="537" y="305" font-size="13" font-weight="700" fill="#1e3a28">HC-TP2 M=1..32 V2 融合</text>
+  <text x="537" y="323" font-size="11.2" fill="#4b6352">SMEM 零冲突 + 16B NVLink 直写</text>
+  <line x1="640" y1="334" x2="640" y2="344" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="526" y="344" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="537" y="363" font-size="13" font-weight="700" fill="#1e3a28">1 核 IPC TopK 合并与过滤</text>
+  <text x="537" y="381" font-size="11.2" fill="#4b6352">草稿与主模型 LMHead 跨卡零同步</text>
+  <line x1="640" y1="392" x2="640" y2="402" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="526" y="402" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="537" y="421" font-size="13" font-weight="700" fill="#1e3a28">有界门铃看门狗 + P2P 预检</text>
+  <text x="537" y="439" font-size="11.2" fill="#4b6352">全 IPC 自旋防挂死 + 非 NVLink 回退</text>
+  <line x1="640" y1="450" x2="640" y2="478" stroke="#7aa2d4" stroke-width="1.2" />
+  <circle cx="640" cy="464" r="9" fill="#ffffff" stroke="#7aa2d4" stroke-width="1.3" />
+  <text x="640" y="468" text-anchor="middle" font-size="13" font-weight="700" fill="#3a669c">+</text>
+  <rect x="526" y="478" width="228" height="60" rx="4" fill="#f0f6ff" stroke="#7aa2d4" stroke-width="1.3" stroke-dasharray="5 3" />
+  <text x="537" y="497" font-size="13" font-weight="700" fill="#1e3a5f">高并发 C>=8 与 EP 切分</text>
+  <text x="537" y="515" font-size="11.2" fill="#476487">4 卡及以上考虑专家并行降读量</text>
+  <text x="537" y="531" font-size="11.2" fill="#476487">避免大批量下 256 专家全读</text>
+  <rect x="723" y="518" width="24" height="15" rx="3" fill="#eef2f7" stroke="#8aa0bc" stroke-width="1.1" />
+  <text x="735.0" y="529.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#3b4f6b">P2</text>
+  <line x1="888" y1="262" x2="888" y2="286" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="774" y="286" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="785" y="305" font-size="13" font-weight="700" fill="#1e3a28">K=7 DFlash2 块验证</text>
+  <text x="785" y="323" font-size="11.2" fill="#4b6352">C=1 编辑/JSON 735–768 · 代码 496</text>
+  <line x1="888" y1="334" x2="888" y2="344" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="774" y="344" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="785" y="363" font-size="13" font-weight="700" fill="#1e3a28">HybridSpec C=1..4 曲线校准</text>
+  <text x="785" y="381" font-size="11.2" fill="#4b6352">C=4 实测曲线 12.3..18.6 ms 降步时</text>
+  <line x1="888" y1="392" x2="888" y2="402" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="774" y="402" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="785" y="421" font-size="13" font-weight="700" fill="#1e3a28">门控 SAM 跨请求后缀</text>
+  <text x="785" y="439" font-size="11.2" fill="#4b6352">T=0 零回退 · 跨请求 +12% · 可选 K=15</text>
+  <line x1="888" y1="450" x2="888" y2="478" stroke="#7aa2d4" stroke-width="1.2" />
+  <circle cx="888" cy="464" r="9" fill="#ffffff" stroke="#7aa2d4" stroke-width="1.3" />
+  <text x="888" y="468" text-anchor="middle" font-size="13" font-weight="700" fill="#3a669c">+</text>
+  <rect x="774" y="478" width="228" height="60" rx="4" fill="#f0f6ff" stroke="#7aa2d4" stroke-width="1.3" stroke-dasharray="5 3" />
+  <text x="785" y="497" font-size="13" font-weight="700" fill="#1e3a5f">后续 Qwen4 及更多模型</text>
+  <text x="785" y="515" font-size="11.2" fill="#476487">复用无损算子与能力探测接口</text>
+  <text x="785" y="531" font-size="11.2" fill="#476487">逐步解除单一模型适配范围</text>
+  <rect x="971" y="518" width="24" height="15" rx="3" fill="#e3edfa" stroke="#5b86c0" stroke-width="1.1" />
+  <text x="983.0" y="529.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e3a5f">P1</text>
+  <line x1="888" y1="538" x2="888" y2="548" stroke="#b8c7da" stroke-width="1.2" stroke-dasharray="3 3" />
+  <rect x="774" y="548" width="228" height="60" rx="4" fill="#fef7eb" stroke="#d4a664" stroke-width="1.3" stroke-dasharray="5 3" />
+  <text x="785" y="567" font-size="13" font-weight="700" fill="#593c14">草稿同策略续训</text>
+  <text x="785" y="585" font-size="11.2" fill="#7a5e34">提升中文与多领域平均接收长度</text>
+  <text x="785" y="601" font-size="11.2" fill="#7a5e34">需训练资源，独立阶段推进</text>
+  <rect x="971" y="588" width="24" height="15" rx="3" fill="#eef2f7" stroke="#8aa0bc" stroke-width="1.1" />
+  <text x="983.0" y="599.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#3b4f6b">P2</text>
+  <line x1="1136" y1="262" x2="1136" y2="286" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="1022" y="286" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="1033" y="305" font-size="13" font-weight="700" fill="#1e3a28">CPU 异步查 Engram</text>
+  <text x="1033" y="323" font-size="11.2" fill="#4b6352">10 线程冷 NVMe pread 零阻塞</text>
+  <line x1="1136" y1="334" x2="1136" y2="344" stroke="#94a3b8" stroke-width="1.2" />
+  <rect x="1022" y="344" width="228" height="48" rx="4" fill="#eef6f0" stroke="#7ab08a" stroke-width="1.3" />
+  <text x="1033" y="363" font-size="13" font-weight="700" fill="#1e3a28">多架构 7.5;8.6;8.9 底座</text>
+  <text x="1033" y="381" font-size="11.2" fill="#4b6352">动态 SM 网格 · 零 fast_math · 独立开关</text>
+  <line x1="1136" y1="392" x2="1136" y2="420" stroke="#7aa2d4" stroke-width="1.2" />
+  <circle cx="1136" cy="406" r="9" fill="#ffffff" stroke="#7aa2d4" stroke-width="1.3" />
+  <text x="1136" y="410" text-anchor="middle" font-size="13" font-weight="700" fill="#3a669c">+</text>
+  <rect x="1022" y="420" width="228" height="60" rx="4" fill="#f0f6ff" stroke="#7aa2d4" stroke-width="1.3" stroke-dasharray="5 3" />
+  <text x="1033" y="439" font-size="13" font-weight="700" fill="#1e3a5f">调度与连续批处理细化</text>
+  <text x="1033" y="457" font-size="11.2" fill="#476487">减少预填充与解码交错抖动</text>
+  <text x="1033" y="473" font-size="11.2" fill="#476487">进一步缩小静态/稳态吞吐差</text>
+  <rect x="1219" y="460" width="24" height="15" rx="3" fill="#eef2f7" stroke="#8aa0bc" stroke-width="1.1" />
+  <text x="1231.0" y="471.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#3b4f6b">P2</text>
+  <line x1="30" y1="638" x2="1250" y2="638" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 4" />
+  <text x="30" y="632" font-size="12.5" font-weight="700" fill="#475569">当前硬件与模型边界下暂未采用项（仅反映双 2080 Ti 250W + Qwen4-35B-A3B 实测权衡，非对原方法通用性的否定）</text>
+  <rect x="30" y="654" width="228" height="46" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3 3" />
+  <text x="41" y="673" font-size="12" font-weight="700" fill="#475569">霍夫曼 HF11 / 定宽 NF11</text>
+  <text x="41" y="691" font-size="11.2" fill="#64748b">SM75 位解包算力受限；NF11 逃逸率偏高</text>
+  <rect x="30" y="708" width="228" height="46" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3 3" />
+  <text x="41" y="727" font-size="12" font-weight="700" fill="#475569">草稿词表 114k / 专家再压</text>
+  <text x="41" y="745" font-size="11.2" fill="#64748b">本模型中文 AL 下降；NVFP4 熵已 3.94/4</text>
+  <rect x="278" y="654" width="228" height="46" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3 3" />
+  <text x="289" y="673" font-size="12" font-weight="700" fill="#475569">MPK 块级持久核</text>
+  <text x="289" y="691" font-size="11.2" fill="#64748b">本机 CUDA Graph 间隙仅 0.4us，收益不抵开销</text>
+  <rect x="278" y="708" width="228" height="46" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3 3" />
+  <text x="289" y="727" font-size="12" font-weight="700" fill="#475569">M=1 三项实验微调</text>
+  <text x="289" y="745" font-size="11.2" fill="#64748b">全图实测 +0.03ms，无草稿回退锁定 S3 基线</text>
+  <rect x="278" y="762" width="228" height="46" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3 3" />
+  <text x="289" y="781" font-size="12" font-weight="700" fill="#475569">L2 权重预读 / QSA 重造</text>
+  <text x="289" y="799" font-size="11.2" fill="#64748b">2080 Ti 仅 5.5 MiB L2，受容量限制暂未采用</text>
+  <rect x="526" y="654" width="228" height="46" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3 3" />
+  <text x="537" y="673" font-size="12" font-weight="700" fill="#475569">HC-TP2 M=1 单跳 K-Split</text>
+  <text x="537" y="691" font-size="11.2" fill="#64748b">本机 NVLink 推 32 KB 慢于 2 跳 2.25 KB</text>
+  <rect x="526" y="708" width="228" height="46" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3 3" />
+  <text x="537" y="727" font-size="12" font-weight="700" fill="#475569">跨卡激活压 Q8</text>
+  <text x="537" y="745" font-size="11.2" fill="#64748b">引入有损误差，不符合本仓库严格无损原则</text>
+  <rect x="526" y="762" width="228" height="46" rx="4" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" />
+  <text x="537" y="781" font-size="12" font-weight="700" fill="#334155">250W 硬件带宽基线参考</text>
+  <text x="537" y="799" font-size="11.2" fill="#64748b">GPU0 纯读 510.5 GB/s · M=1 物理底约 5.08 ms</text>
+  <rect x="774" y="654" width="228" height="46" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3 3" />
+  <text x="785" y="673" font-size="12" font-weight="700" fill="#475569">宽树验证 / 多草稿并行</text>
+  <text x="785" y="691" font-size="11.2" fill="#64748b">256 专家模型在 M=16 时激活专家并集显著膨胀</text>
+  <rect x="774" y="708" width="228" height="46" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3 3" />
+  <text x="785" y="727" font-size="12" font-weight="700" fill="#475569">默认 K=15 / 关 MULTI_REQ</text>
+  <text x="785" y="745" font-size="11.2" fill="#64748b">K=15 保留可选开关；关多并发剪枝降 3%–13%</text>
+  <rect x="1022" y="654" width="228" height="46" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3 3" />
+  <text x="1033" y="673" font-size="12" font-weight="700" fill="#475569">Engram 压缩 / 19G 锁页</text>
+  <text x="1033" y="691" font-size="11.2" fill="#64748b">32 GiB 宿主机内存受限；64G+ 可开 ram 放置</text>
+  <line x1="30" y1="836" x2="1250" y2="836" stroke="#e2e8f0" stroke-width="1" />
+  <text x="30" y="860" font-size="14" font-weight="700" fill="#334155">当前硬件实测物理边界（用于理解优化上限与权衡依据）</text>
+  <rect x="30" y="874" width="396" height="96" rx="5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" />
+  <rect x="44" y="887" width="150" height="28" rx="4" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" />
+  <text x="119" y="905" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">250W 无草稿 M=1</text>
+  <line x1="194" y1="901" x2="262" y2="901" stroke="#94a3b8" stroke-width="1.3" />
+  <circle cx="228" cy="901" r="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" />
+  <text x="228" y="905" text-anchor="middle" font-size="12" font-weight="700" fill="#475569">↔</text>
+  <rect x="262" y="887" width="150" height="28" rx="4" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" />
+  <text x="337" y="905" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">显存带宽边界</text>
+  <text x="44" y="937" font-size="11.8" fill="#475569">GPU0 纯读上限 510.5 GB/s，每步必读 1.84 GB；</text>
+  <text x="44" y="955" font-size="11.8" fill="#475569">纯搬运约 3.68 ms，当前已达 180.29 tok/s (5.55 ms)。</text>
+  <rect x="446" y="874" width="396" height="96" rx="5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" />
+  <rect x="460" y="887" width="150" height="28" rx="4" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" />
+  <text x="535" y="905" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">256 选 8 细粒度 MoE</text>
+  <line x1="610" y1="901" x2="678" y2="901" stroke="#94a3b8" stroke-width="1.3" />
+  <circle cx="644" cy="901" r="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" />
+  <text x="644" y="905" text-anchor="middle" font-size="12" font-weight="700" fill="#475569">↔</text>
+  <rect x="678" y="887" width="150" height="28" rx="4" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" />
+  <text x="753" y="905" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">C=4 扩展边界</text>
+  <text x="460" y="937" font-size="11.8" fill="#475569">M=8 激活约 30 专家，M=32 扩至约 120 专家；</text>
+  <text x="460" y="955" font-size="11.8" fill="#475569">单 MoE 搬运占 5.76 ms，步时由 10.1 升至 18.6 ms。</text>
+  <rect x="862" y="874" width="396" height="96" rx="5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.3" />
+  <rect x="876" y="887" width="150" height="28" rx="4" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" />
+  <text x="951" y="905" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">同层压缩 vs 量化</text>
+  <line x1="1026" y1="901" x2="1094" y2="901" stroke="#94a3b8" stroke-width="1.3" />
+  <circle cx="1060" cy="901" r="10" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" />
+  <text x="1060" y="905" text-anchor="middle" font-size="12" font-weight="700" fill="#475569">↔</text>
+  <rect x="1094" y="887" width="150" height="28" rx="4" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2" />
+  <text x="1169" y="905" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">分层互补边界</text>
+  <text x="876" y="937" font-size="11.8" fill="#475569">NVFP4 信息熵 3.94/4 bit，再压收益微弱；</text>
+  <text x="876" y="955" font-size="11.8" fill="#475569">改为分层组合：专家 NVFP4 + 稠密层 0-ULP NF12。</text>
+</svg>

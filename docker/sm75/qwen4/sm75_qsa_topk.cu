@@ -131,7 +131,9 @@ __global__ void __launch_bounds__(1024) sm75_qsa_exact_topk512_expand_kernel(
     int64_t stride_logits_row,
     int64_t stride_out_row,
     int max_cols,
-    bool pos_is_i64
+    bool pos_is_i64,
+    const int32_t* __restrict__ active_m_ptr = nullptr,
+    int active_m_dql = 0
 ) {
     constexpr int BLOCK_TOPK = 512;
     constexpr int COMPRESS_RATIO = 4;
@@ -139,6 +141,25 @@ __global__ void __launch_bounds__(1024) sm75_qsa_exact_topk512_expand_kernel(
 
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
+    int32_t* out_row = out + static_cast<int64_t>(row) * stride_out_row;
+    bool row_inactive = false;
+    if (active_m_ptr != nullptr) {
+        if (active_m_dql > 0) {
+            const int req = row / active_m_dql;
+            const int lpos = row - req * active_m_dql;
+            const int am = max(1, min(active_m_dql, active_m_ptr[req]));
+            row_inactive = (lpos >= am);
+        } else {
+            row_inactive = (row >= *active_m_ptr);
+        }
+    }
+    if (row_inactive) {
+        if (tid == 0) {
+            out_row[0] = 0;
+            out_row[OUTPUT_WIDTH] = 1;
+        }
+        return;
+    }
 
     const int pos = pos_is_i64
         ? static_cast<int>(reinterpret_cast<const int64_t*>(query_positions)[row])
@@ -149,8 +170,6 @@ __global__ void __launch_bounds__(1024) sm75_qsa_exact_topk512_expand_kernel(
     const int expanded_count = complete_blocks * COMPRESS_RATIO;
     const int tail_start = ((pos + 1) / COMPRESS_RATIO) * COMPRESS_RATIO;
     const int tail_count = (pos + 1) - tail_start;
-
-    int32_t* out_row = out + static_cast<int64_t>(row) * stride_out_row;
 
     // Fast path: vis <= 512 -> ALL blocks 0..vis-1 selected, zero histogram!
     if (vis <= BLOCK_TOPK) {
@@ -395,7 +414,8 @@ void sm75_qsa_exact_topk512_expand_launch(
     torch::Tensor logits,
     torch::Tensor query_positions,
     torch::Tensor visible_blocks,
-    torch::Tensor out
+    torch::Tensor out,
+    c10::optional<torch::Tensor> active_m_opt = c10::nullopt
 ) {
     const c10::cuda::CUDAGuard device_guard(logits.device());
     const int num_rows = static_cast<int>(logits.size(0));
@@ -403,6 +423,9 @@ void sm75_qsa_exact_topk512_expand_launch(
     const bool pos_is_i64 = (query_positions.scalar_type() == torch::kInt64);
     TORCH_CHECK(pos_is_i64 || query_positions.scalar_type() == torch::kInt32,
                 "query_positions must be int32 or int64");
+    const int32_t* am_ptr = (active_m_opt.has_value() && active_m_opt->defined()) ? active_m_opt->data_ptr<int32_t>() : nullptr;
+    const int am_len = (am_ptr != nullptr) ? static_cast<int>(active_m_opt->numel()) : 0;
+    const int am_dql = (am_len > 1 && (num_rows % am_len) == 0) ? (num_rows / am_len) : 0;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     sm75_qsa_exact_topk512_expand_kernel<<<num_rows, 1024, 0, stream>>>(
         logits.data_ptr<float>(),
@@ -412,7 +435,9 @@ void sm75_qsa_exact_topk512_expand_launch(
         logits.stride(0),
         out.stride(0),
         static_cast<int>(logits.size(1)),
-        pos_is_i64
+        pos_is_i64,
+        am_ptr,
+        am_dql
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -420,5 +445,7 @@ void sm75_qsa_exact_topk512_expand_launch(
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("qsa_exact_topk512_expand", &sm75_qsa_exact_topk512_expand_launch);
+    m.def("qsa_exact_topk512_expand", &sm75_qsa_exact_topk512_expand_launch,
+          py::arg("logits"), py::arg("query_positions"), py::arg("visible_blocks"),
+          py::arg("out"), py::arg("active_m") = c10::nullopt);
 }

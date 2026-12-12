@@ -18,6 +18,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
+#include "hvllm_arch.cuh"
 #include <cstdint>
 #include <cmath>
 
@@ -871,13 +872,14 @@ void exact_lmhead_stage2_verify(
   auto* d_best_exact = reinterpret_cast<unsigned long long*>(ctrl_u64.data_ptr<int64_t>()) + 1;
   auto* d_cand_count = reinterpret_cast<uint32_t*>(ctrl_u32.data_ptr<int32_t>());
   auto* d_work_cursor = d_cand_count + 1;
+  const int sm_ctas = hvllm::device_sm_count();
 
-  stage1_75_filter_kernel<<<68, 256, 0, stream>>>(
+  stage1_75_filter_kernel<<<sm_ctas, 256, 0, stream>>>(
       ub_buf.data_ptr<float>(), static_cast<int>(valid_n),
       tau_global.data_ptr<float>(), cand_ids.data_ptr<int32_t>(), d_cand_count);
 
   if (has_temp) {
-    stage2_exact_verify_kernel<true><<<68, 128, 0, stream>>>(
+    stage2_exact_verify_kernel<true><<<sm_ctas, 128, 0, stream>>>(
         reinterpret_cast<const __half*>(h.data_ptr<at::Half>()),
         nf12_packed.data_ptr<uint8_t>(),
         reinterpret_cast<const uint4*>(nf12_escapes.data_ptr<int16_t>()),
@@ -885,7 +887,7 @@ void exact_lmhead_stage2_verify(
         static_cast<uint32_t>(vocab_start), inv_temp, seed, d_pos,
         cand_ids.data_ptr<int32_t>(), d_cand_count, d_work_cursor, d_best_exact);
   } else {
-    stage2_exact_verify_kernel<false><<<68, 128, 0, stream>>>(
+    stage2_exact_verify_kernel<false><<<sm_ctas, 128, 0, stream>>>(
         reinterpret_cast<const __half*>(h.data_ptr<at::Half>()),
         nf12_packed.data_ptr<uint8_t>(),
         reinterpret_cast<const uint4*>(nf12_escapes.data_ptr<int16_t>()),
@@ -1232,8 +1234,10 @@ __global__ void __launch_bounds__(32) stage1_5_incumbent_m_kernel(
     uint32_t base_x4,
     int kb,
     const unsigned long long* __restrict__ d_best_coarse,  // [M]
-    float* __restrict__ d_tau_local) {      // [M]
+    float* __restrict__ d_tau_local,        // [M]
+    const int32_t* __restrict__ active_m_ptr = nullptr) {
   const int m = blockIdx.x;
+  if (active_m_ptr != nullptr && m >= *active_m_ptr) return;
   const int lane = threadIdx.x & 31;
   const uint32_t best_row = 0xFFFFFFFFu - static_cast<uint32_t>(d_best_coarse[m] & 0xFFFFFFFFull);
   const float exact_val = exact_nf12_row_warp(
@@ -1252,10 +1256,12 @@ __global__ void __launch_bounds__(256) stage1_75_filter_m_kernel(
     const float* __restrict__ d_tau_global,  // [M_VAL]
     int32_t* __restrict__ cand_ids,
     uint8_t* __restrict__ cand_masks,
-    uint32_t* __restrict__ d_cand_count) {
+    uint32_t* __restrict__ d_cand_count,
+    const int32_t* __restrict__ active_m_ptr = nullptr) {
+  const int m_eff = (active_m_ptr != nullptr) ? max(1, min(M_VAL, *active_m_ptr)) : M_VAL;
   float tau[8];
 #pragma unroll
-  for (int m = 0; m < 8; ++m) tau[m] = (m < M_VAL) ? d_tau_global[m] : 1e30f;
+  for (int m = 0; m < 8; ++m) tau[m] = (m < m_eff) ? d_tau_global[m] : 1e30f;
 
   const float4* ub4 = reinterpret_cast<const float4*>(ub_buf);
   const int stride = gridDim.x * 256;
@@ -1450,14 +1456,17 @@ __global__ void __launch_bounds__(32) unpack_best_m_kernel(
 
 template <bool DRAFT_IS_I64>
 __global__ void __launch_bounds__(32) greedy_reject_from_argmax_kernel(
-    int64_t* __restrict__ sampled,          // [1, num_spec_steps + 1]
-    int32_t* __restrict__ num_sampled,      // [1]
+    int64_t* __restrict__ sampled,          // [num_reqs, sampled_stride]
+    int32_t* __restrict__ num_sampled,      // [num_reqs]
     const int64_t* __restrict__ target_argmax,  // [M]
     const void* __restrict__ draft_sampled,     // [M] int32 or int64
-    const int32_t* __restrict__ cu_num_logits) {  // [2]
+    const int32_t* __restrict__ cu_num_logits,  // [num_reqs + 1]
+    int64_t sampled_stride) {
   if (threadIdx.x != 0) return;
-  const int32_t start_idx = cu_num_logits[0];
-  const int32_t end_idx = cu_num_logits[1];
+  const int req = blockIdx.x;
+  int64_t* s_row = sampled + static_cast<int64_t>(req) * sampled_stride;
+  const int32_t start_idx = cu_num_logits[req];
+  const int32_t end_idx = cu_num_logits[req + 1];
   const int32_t num_draft = end_idx - start_idx - 1;
   int32_t accepted_len = 0;
   bool verifying = true;
@@ -1470,15 +1479,15 @@ __global__ void __launch_bounds__(32) greedy_reject_from_argmax_kernel(
       const bool is_valid_draft = (draft_tok >= 0);
       const int64_t targ = target_argmax[logit_idx];
       const bool accepted = (targ == draft_tok) && is_valid_draft;
-      sampled[i] = targ;
+      s_row[i] = targ;
       if (accepted) accepted_len += 1;
       verifying = accepted;
     }
   }
-  if (accepted_len == num_draft) {
-    sampled[num_draft] = target_argmax[end_idx - 1];
+  if (accepted_len == num_draft && num_draft >= 0) {
+    s_row[num_draft] = target_argmax[end_idx - 1];
   }
-  num_sampled[0] = accepted_len + 1;
+  num_sampled[req] = accepted_len + 1;
 }
 
 void exact_lmhead_stage1_incumbent_m(
@@ -1495,13 +1504,15 @@ void exact_lmhead_stage1_incumbent_m(
     torch::Tensor ub_buf,         // [8, N] fp32
     torch::Tensor ctrl_u64,       // [16] int64: [0..7]=best_coarse, [8..15]=best_exact
     torch::Tensor ctrl_u32,       // [2] int32: cand_count, work_cursor
-    torch::Tensor tau_local) {    // [>=M] fp32
+    torch::Tensor tau_local,      // [>=M] fp32
+    c10::optional<torch::Tensor> active_m_opt = c10::nullopt) {
   const c10::cuda::CUDAGuard device_guard(h.device());
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   const int M = static_cast<int>(h.size(0));
   TORCH_CHECK(M >= 2 && M <= kMaxM, "exact_lmhead_stage1_incumbent_m requires 2 <= M <= 8");
   const int N = static_cast<int>(q4_packed.size(0));
   const int kb = 2048 / 64;
+  const int32_t* am_ptr = (active_m_opt.has_value() && active_m_opt->defined()) ? active_m_opt->data_ptr<int32_t>() : nullptr;
 
   auto* d_best_coarse = reinterpret_cast<unsigned long long*>(ctrl_u64.data_ptr<int64_t>());
   auto* d_best_exact = d_best_coarse + kMaxM;
@@ -1536,7 +1547,7 @@ void exact_lmhead_stage1_incumbent_m(
       nf12_packed.data_ptr<uint8_t>(),
       reinterpret_cast<const uint4*>(nf12_escapes.data_ptr<int16_t>()),
       exp_base_x4(static_cast<uint32_t>(exp_base)), kb,
-      d_best_coarse, tau_local.data_ptr<float>());
+      d_best_coarse, tau_local.data_ptr<float>(), am_ptr);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1555,24 +1566,28 @@ void exact_lmhead_stage2_verify_m(
     torch::Tensor ctrl_u64,       // [16] int64
     torch::Tensor ctrl_u32,       // [2] int32
     torch::Tensor out_val,        // [>=M] fp32
-    torch::Tensor out_id) {       // [>=M] int64
+    torch::Tensor out_id,         // [>=M] int64
+    c10::optional<torch::Tensor> active_m_opt = c10::nullopt) {
   const c10::cuda::CUDAGuard device_guard(h.device());
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   const int M = static_cast<int>(h.size(0));
   TORCH_CHECK(M >= 2 && M <= kMaxM, "exact_lmhead_stage2_verify_m requires 2 <= M <= 8");
   const int kb = 2048 / 64;
+  const int32_t* am_ptr = (active_m_opt.has_value() && active_m_opt->defined()) ? active_m_opt->data_ptr<int32_t>() : nullptr;
 
   auto* d_best_exact = reinterpret_cast<unsigned long long*>(ctrl_u64.data_ptr<int64_t>()) + kMaxM;
   auto* d_cand_count = reinterpret_cast<uint32_t*>(ctrl_u32.data_ptr<int32_t>());
   auto* d_work_cursor = d_cand_count + 1;
+  const int ctas_2x = hvllm::scaled_sm_ctas(2);
+  const int ctas_4x = hvllm::scaled_sm_ctas(4);
 
 #define LAUNCH_STAGE2_M(MV) \
   do { \
-    stage1_75_filter_m_kernel<MV><<<136, 256, 0, stream>>>( \
+    stage1_75_filter_m_kernel<MV><<<ctas_2x, 256, 0, stream>>>( \
         ub_buf.data_ptr<float>(), static_cast<int>(N_stride), static_cast<int>(valid_n), \
         tau_global.data_ptr<float>(), cand_ids.data_ptr<int32_t>(), \
-        cand_masks.data_ptr<uint8_t>(), d_cand_count); \
-    stage2_exact_verify_m_kernel<MV><<<272, 128, 0, stream>>>( \
+        cand_masks.data_ptr<uint8_t>(), d_cand_count, am_ptr); \
+    stage2_exact_verify_m_kernel<MV><<<ctas_4x, 128, 0, stream>>>( \
         reinterpret_cast<const __half*>(h.data_ptr<at::Half>()), \
         nf12_packed.data_ptr<uint8_t>(), \
         reinterpret_cast<const uint4*>(nf12_escapes.data_ptr<int16_t>()), \
@@ -1599,26 +1614,29 @@ void exact_lmhead_stage2_verify_m(
 }
 
 void greedy_reject_from_argmax(
-    torch::Tensor sampled,         // [1, num_spec_steps + 1] int64
-    torch::Tensor num_sampled,     // [1] int32
+    torch::Tensor sampled,         // [num_reqs, num_spec_steps + 1] int64
+    torch::Tensor num_sampled,     // [num_reqs] int32
     torch::Tensor target_argmax,   // [>=M] int64
     torch::Tensor draft_sampled,   // [M] int32 or int64
-    torch::Tensor cu_num_logits) { // [2] int32
+    torch::Tensor cu_num_logits) { // [num_reqs + 1] int32
   const c10::cuda::CUDAGuard device_guard(sampled.device());
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   TORCH_CHECK(sampled.dtype() == torch::kInt64 && num_sampled.dtype() == torch::kInt32);
   TORCH_CHECK(target_argmax.dtype() == torch::kInt64 && cu_num_logits.dtype() == torch::kInt32);
+  const int num_reqs = static_cast<int>(sampled.size(0));
+  const int64_t sampled_stride = sampled.stride(0);
+  TORCH_CHECK(num_reqs >= 1 && num_sampled.size(0) >= num_reqs && cu_num_logits.size(0) >= num_reqs + 1);
   if (draft_sampled.dtype() == torch::kInt64) {
-    greedy_reject_from_argmax_kernel<true><<<1, 32, 0, stream>>>(
+    greedy_reject_from_argmax_kernel<true><<<num_reqs, 32, 0, stream>>>(
         sampled.data_ptr<int64_t>(), num_sampled.data_ptr<int32_t>(),
         target_argmax.data_ptr<int64_t>(), draft_sampled.data_ptr<int64_t>(),
-        cu_num_logits.data_ptr<int32_t>());
+        cu_num_logits.data_ptr<int32_t>(), sampled_stride);
   } else {
     TORCH_CHECK(draft_sampled.dtype() == torch::kInt32);
-    greedy_reject_from_argmax_kernel<false><<<1, 32, 0, stream>>>(
+    greedy_reject_from_argmax_kernel<false><<<num_reqs, 32, 0, stream>>>(
         sampled.data_ptr<int64_t>(), num_sampled.data_ptr<int32_t>(),
         target_argmax.data_ptr<int64_t>(), draft_sampled.data_ptr<int32_t>(),
-        cu_num_logits.data_ptr<int32_t>());
+        cu_num_logits.data_ptr<int32_t>(), sampled_stride);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1789,83 +1807,6 @@ __global__ void __launch_bounds__(256) stage1_5_filtered_incumbent_kernel(
   }
 }
 
-// Stage 1.75a (3 us L2-hot piecewise 64-bin histogram for min_p==0):
-//   b = 0      : d <= 0.0         (ub >= z_inc)
-//   b = 1..31  : 0.0 < d <= 15.5  (width 0.5, upper edge d = 0.5 * b)
-//   b = 32..62 : 15.5 < d <= 77.5 (width 2.0, upper edge d = 15.5 + 2.0 * (b - 31))
-//   b = 63     : d > 77.5
-__device__ __forceinline__ float hist_bin_depth(int b) {
-  if (b <= 0) return 0.0f;
-  if (b <= 31) return 0.5f * static_cast<float>(b);
-  return 15.5f + 2.0f * static_cast<float>(b - 31);
-}
-
-__global__ void __launch_bounds__(256) stage1_75_topk_hist_kernel(
-    const float* __restrict__ ub_buf,
-    int valid_n,
-    const float* __restrict__ d_z_inc_global,
-    uint32_t* __restrict__ d_hist) {  // [64] in cand_gids[0..63] (free before stage2!)
-  __shared__ uint32_t s_h[64];
-  const int tid = threadIdx.x;
-  if (tid < 64) s_h[tid] = 0u;
-  __syncthreads();
-
-  const float z_inc = d_z_inc_global[0];
-  const int stride = gridDim.x * 256;
-  for (int i = blockIdx.x * 256 + tid; i < valid_n; i += stride) {
-    const float d = z_inc - ub_buf[i];
-    int b;
-    if (d <= 0.0f) {
-      b = 0;
-    } else if (d <= 15.5f) {
-      b = 1 + static_cast<int>(d * 2.0f);
-      if (b > 31) b = 31;
-    } else if (d <= 77.5f) {
-      b = 32 + static_cast<int>((d - 15.5f) * 0.5f);
-      if (b > 62) b = 62;
-    } else {
-      b = 63;
-    }
-    atomicAdd(&s_h[b], 1u);
-  }
-  __syncthreads();
-  if (tid < 64 && s_h[tid] != 0u) {
-    atomicAdd(&d_hist[tid], s_h[tid]);
-  }
-}
-
-__global__ void __launch_bounds__(64) stage1_75_topk_tau_from_hist_kernel(
-    const float* __restrict__ d_z_inc_global,
-    int top_k,
-    int vocab_sz,
-    const uint32_t* __restrict__ d_hist,
-    float* __restrict__ e_tail_f32) {
-  if (threadIdx.x != 0) return;
-  const float z_inc = d_z_inc_global[0];
-  const uint32_t want_k = (top_k < vocab_sz) ? static_cast<uint32_t>(max(top_k * 2, 64)) : 128u;
-  // Cap Stage-2 verification strictly below kMaxStage2Cand (6144) so overflow is nearly zero!
-  constexpr uint32_t kHistCap = 3072u;
-
-  uint32_t cum = d_hist[0];
-  int chosen = 0;
-  int b_k = -1;
-  if (cum >= want_k) b_k = 0;
-
-  if (cum <= kHistCap) {
-    for (int b = 1; b < 63; ++b) {
-      const uint32_t next_cum = cum + d_hist[b];
-      if (next_cum > kHistCap) break;
-      cum = next_cum;
-      chosen = b;
-      if (b_k < 0 && cum >= want_k) b_k = b;
-      if (b_k >= 0 && hist_bin_depth(b) >= hist_bin_depth(b_k) + 6.5f) {
-        break;
-      }
-    }
-  }
-  e_tail_f32[1] = z_inc - hist_bin_depth(chosen);
-}
-
 // Stage 1.75 (filtered): scan L2-hot ub_buf[0..valid_n-1] against exact tau,
 // append up to kMaxStage2Cand surviving rows, and accumulate tail upper bound E_tail if top_p < 1.0!
 __global__ void __launch_bounds__(256) stage1_75_filtered_scan_kernel(
@@ -1877,7 +1818,6 @@ __global__ void __launch_bounds__(256) stage1_75_filtered_scan_kernel(
     float min_p,
     int top_k,
     float top_p,
-    bool use_hist_tau,
     int32_t* __restrict__ cand_ids,
     uint32_t* __restrict__ d_cand_count,
     float* __restrict__ e_tail_f32) {
@@ -1886,9 +1826,6 @@ __global__ void __launch_bounds__(256) stage1_75_filtered_scan_kernel(
   bool need_tail = false;
   if (min_p > 0.0f) {
     tau = z_inc + temp * logf(min_p) - 0.05f;
-  } else if (use_hist_tau) {
-    tau = e_tail_f32[1];
-    need_tail = (top_p < 1.0f);
   } else if (top_k <= 256) {
     tau = z_inc - fmaxf(6.5f, 9.5f * temp);
     need_tail = (top_p < 1.0f);
@@ -3668,6 +3605,78 @@ void exact_lmhead_stage1_filtered_incumbent(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+static void launch_stage4_exact_sample_chain(
+    cudaStream_t stream,
+    const uint32_t* d_certified,
+    uint32_t* d_fb_zmax_ord,
+    uint32_t* d_fb_zmin_ord,
+    uint32_t* d_s4_fast_done,
+    const __half* p_h,
+    const uint8_t* p_w,
+    const uint4* p_e,
+    uint32_t bx4,
+    int kb,
+    int valid_n,
+    uint32_t vocab_start,
+    int vocab_sz,
+    const int32_t* pm_ptr,
+    const int32_t* oc_ptr,
+    float r_p,
+    float inv_r_p,
+    float f_p,
+    float p_p,
+    float T,
+    float inv_T,
+    float mp,
+    int tk,
+    float tp,
+    int64_t seed,
+    const int64_t* d_pos,
+    float* ub_buf,
+    int32_t* cand_ids,
+    float* cand_vals,
+    uint32_t* cand_gids,
+    int64_t* out_id,
+    int tp_rank,
+    int tp_size,
+    uint64_t* p_cand,
+    const uint64_t* l_cand,
+    uint32_t* p_hdr,
+    const uint32_t* l_hdr,
+    uint32_t* p_seq) {
+  const int sm_ctas = hvllm::device_sm_count();
+  const int ctas_4x = hvllm::scaled_sm_ctas(4);
+  stage4_full_nf12_if_uncertified_kernel<<<ctas_4x, 64, 0, stream>>>(
+      d_certified, p_h, p_w, p_e, bx4, kb, valid_n, vocab_start,
+      pm_ptr, oc_ptr, r_p, inv_r_p, f_p, p_p,
+      ub_buf, d_fb_zmax_ord, d_fb_zmin_ord);
+
+  stage4_sync_minmax_kernel<<<1, 256, 0, stream>>>(
+      d_certified, d_fb_zmax_ord, d_fb_zmin_ord, tk, tp, vocab_sz, seed,
+      tp_rank, tp_size, p_hdr, l_hdr, p_seq, cand_ids, d_s4_fast_done);
+
+  stage4_68cta_hist256_kernel<<<sm_ctas, 256, 0, stream>>>(
+      d_certified, ub_buf, valid_n, inv_T, mp, tk, tp, vocab_sz, cand_ids);
+
+  stage4_pick_bucket_kernel<<<1, 256, 0, stream>>>(
+      d_certified, tk, tp, vocab_sz, tp_size,
+      p_cand, l_cand, p_hdr, l_hdr, p_seq, cand_ids);
+
+  stage4_68cta_compact_and_gumbel_kernel<<<sm_ctas, 256, 0, stream>>>(
+      d_certified, ub_buf, valid_n, vocab_start, inv_T, mp, d_pos,
+      cand_ids, cand_vals, cand_gids);
+
+  stage4_finish_small_kernel<<<1, 256, 0, stream>>>(
+      d_certified, cand_vals, cand_gids, inv_T, tk, tp, vocab_sz, d_pos,
+      tp_rank, tp_size, p_cand, l_cand, p_hdr, l_hdr, p_seq,
+      cand_ids, d_s4_fast_done, out_id);
+
+  stage4_bisect_and_sample_kernel<<<1, 256, 0, stream>>>(
+      d_certified, d_s4_fast_done, ub_buf, valid_n, vocab_start, vocab_sz,
+      d_fb_zmax_ord, d_fb_zmin_ord, T, inv_T, mp, tk, tp, seed, d_pos,
+      tp_rank, tp_size, p_cand, l_cand, p_hdr, l_hdr, p_seq, out_id);
+}
+
 void exact_lmhead_stage2_filtered_sample(
     torch::Tensor h,
     torch::Tensor nf12_packed,
@@ -3741,24 +3750,15 @@ void exact_lmhead_stage2_filtered_sample(
   const auto* l_hdr = reinterpret_cast<const uint32_t*>(local_hdr_ptr);
   auto* p_seq = reinterpret_cast<uint32_t*>(d_lmh_seq_ptr);
 
-  const bool use_hist_tau = (mp == 0.0f && ((tk < vocab_sz && tk <= 512) || tp < 1.0f));
   const bool need_tail = (mp == 0.0f && tp < 1.0f);
-  if (use_hist_tau) {
-    cudaMemsetAsync(cand_gids.data_ptr<int32_t>(), 0, 64 * sizeof(uint32_t), stream);
-    stage1_75_topk_hist_kernel<<<68, 256, 0, stream>>>(
-        ub_buf.data_ptr<float>(), static_cast<int>(valid_n),
-        tau_global.data_ptr<float>(), reinterpret_cast<uint32_t*>(cand_gids.data_ptr<int32_t>()));
-    stage1_75_topk_tau_from_hist_kernel<<<1, 64, 0, stream>>>(
-        tau_global.data_ptr<float>(), tk, vocab_sz,
-        reinterpret_cast<const uint32_t*>(cand_gids.data_ptr<int32_t>()), e_tail_f32.data_ptr<float>());
-  }
+  const int sm_ctas = hvllm::device_sm_count();
 
-  stage1_75_filtered_scan_kernel<<<68, 256, 0, stream>>>(
+  stage1_75_filtered_scan_kernel<<<sm_ctas, 256, 0, stream>>>(
       ub_buf.data_ptr<float>(), static_cast<int>(valid_n),
-      tau_global.data_ptr<float>(), T, inv_T, mp, tk, tp, use_hist_tau,
+      tau_global.data_ptr<float>(), T, inv_T, mp, tk, tp,
       cand_ids.data_ptr<int32_t>(), d_cand_count, e_tail_f32.data_ptr<float>());
 
-  stage2_filtered_verify_kernel<<<68, 128, 0, stream>>>(
+  stage2_filtered_verify_kernel<<<sm_ctas, 128, 0, stream>>>(
       p_h, p_w, p_e, bx4, kb, static_cast<uint32_t>(vocab_start),
       pm_ptr, oc_ptr, r_p, inv_r_p, f_p, p_p, inv_T, need_tail,
       tau_global.data_ptr<float>(),
@@ -3775,46 +3775,14 @@ void exact_lmhead_stage2_filtered_sample(
       static_cast<int>(tp_rank), static_cast<int>(tp_size),
       p_cand, l_cand, p_hdr, l_hdr, p_seq, d_certified, d_cert_reason, out_id.data_ptr<int64_t>());
 
-  stage4_full_nf12_if_uncertified_kernel<<<272, 64, 0, stream>>>(
-      d_certified, p_h, p_w, p_e, bx4, kb,
-      static_cast<int>(valid_n), static_cast<uint32_t>(vocab_start),
-      pm_ptr, oc_ptr, r_p, inv_r_p, f_p, p_p,
-      ub_buf.data_ptr<float>(), d_fb_zmax_ord, d_fb_zmin_ord);
-
-  stage4_sync_minmax_kernel<<<1, 256, 0, stream>>>(
-      d_certified, d_fb_zmax_ord, d_fb_zmin_ord, tk, tp, vocab_sz, seed,
-      static_cast<int>(tp_rank), static_cast<int>(tp_size),
-      p_hdr, l_hdr, p_seq, cand_ids.data_ptr<int32_t>(), d_s4_fast_done);
-
-  stage4_68cta_hist256_kernel<<<68, 256, 0, stream>>>(
-      d_certified, ub_buf.data_ptr<float>(), static_cast<int>(valid_n),
-      inv_T, mp, tk, tp, vocab_sz, cand_ids.data_ptr<int32_t>());
-
-  stage4_pick_bucket_kernel<<<1, 256, 0, stream>>>(
-      d_certified, tk, tp, vocab_sz, static_cast<int>(tp_size),
-      p_cand, l_cand, p_hdr, l_hdr, p_seq, cand_ids.data_ptr<int32_t>());
-
-  stage4_68cta_compact_and_gumbel_kernel<<<68, 256, 0, stream>>>(
-      d_certified, ub_buf.data_ptr<float>(), static_cast<int>(valid_n),
-      static_cast<uint32_t>(vocab_start), inv_T, mp, d_pos,
-      cand_ids.data_ptr<int32_t>(), cand_vals.data_ptr<float>(),
-      reinterpret_cast<uint32_t*>(cand_gids.data_ptr<int32_t>()));
-
-  stage4_finish_small_kernel<<<1, 256, 0, stream>>>(
-      d_certified, cand_vals.data_ptr<float>(),
-      reinterpret_cast<const uint32_t*>(cand_gids.data_ptr<int32_t>()),
-      inv_T, tk, tp, vocab_sz, d_pos,
-      static_cast<int>(tp_rank), static_cast<int>(tp_size),
-      p_cand, l_cand, p_hdr, l_hdr, p_seq,
-      cand_ids.data_ptr<int32_t>(), d_s4_fast_done, out_id.data_ptr<int64_t>());
-
-  stage4_bisect_and_sample_kernel<<<1, 256, 0, stream>>>(
-      d_certified, d_s4_fast_done, ub_buf.data_ptr<float>(),
-      static_cast<int>(valid_n), static_cast<uint32_t>(vocab_start), vocab_sz,
-      d_fb_zmax_ord, d_fb_zmin_ord,
-      T, inv_T, mp, tk, tp, seed, d_pos,
-      static_cast<int>(tp_rank), static_cast<int>(tp_size),
-      p_cand, l_cand, p_hdr, l_hdr, p_seq, out_id.data_ptr<int64_t>());
+  launch_stage4_exact_sample_chain(
+      stream, d_certified, d_fb_zmax_ord, d_fb_zmin_ord, d_s4_fast_done,
+      p_h, p_w, p_e, bx4, kb, static_cast<int>(valid_n), static_cast<uint32_t>(vocab_start),
+      vocab_sz, pm_ptr, oc_ptr, r_p, inv_r_p, f_p, p_p, T, inv_T, mp, tk, tp,
+      seed, d_pos, ub_buf.data_ptr<float>(), cand_ids.data_ptr<int32_t>(),
+      cand_vals.data_ptr<float>(), reinterpret_cast<uint32_t*>(cand_gids.data_ptr<int32_t>()),
+      out_id.data_ptr<int64_t>(), static_cast<int>(tp_rank), static_cast<int>(tp_size),
+      p_cand, l_cand, p_hdr, l_hdr, p_seq);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -3873,6 +3841,10 @@ void exact_lmhead_direct_stage4_sample(
   auto* d_fb_zmin_ord = d_ctrl32 + 4;
   auto* d_s4_fast_done = d_ctrl32 + 7;
 
+  const auto* p_h = reinterpret_cast<const __half*>(h.data_ptr<at::Half>());
+  const uint8_t* p_w = nf12_packed.data_ptr<uint8_t>();
+  const uint4* p_e = reinterpret_cast<const uint4*>(nf12_escapes.data_ptr<int16_t>());
+  const uint32_t bx4 = exp_base_x4(static_cast<uint32_t>(exp_base));
   const int64_t* d_pos = pos_gpu.data_ptr<int64_t>();
   auto* p_cand = reinterpret_cast<uint64_t*>(peer_cand_ptr);
   const auto* l_cand = reinterpret_cast<const uint64_t*>(local_cand_ptr);
@@ -3881,51 +3853,18 @@ void exact_lmhead_direct_stage4_sample(
   auto* p_seq = reinterpret_cast<uint32_t*>(d_lmh_seq_ptr);
 
   stage4_direct_init_kernel<<<1, 32, 0, stream>>>(d_ctrl32);
-  stage4_full_nf12_if_uncertified_kernel<<<272, 64, 0, stream>>>(
-      d_certified, reinterpret_cast<const __half*>(h.data_ptr<at::Half>()),
-      nf12_packed.data_ptr<uint8_t>(),
-      reinterpret_cast<const uint4*>(nf12_escapes.data_ptr<int16_t>()),
-      exp_base_x4(static_cast<uint32_t>(exp_base)), kb,
-      static_cast<int>(valid_n), static_cast<uint32_t>(vocab_start),
-      pm_ptr, oc_ptr, r_p, inv_r_p, f_p, p_p,
-      ub_buf.data_ptr<float>(), d_fb_zmax_ord, d_fb_zmin_ord);
-
-  stage4_sync_minmax_kernel<<<1, 256, 0, stream>>>(
-      d_certified, d_fb_zmax_ord, d_fb_zmin_ord, tk, tp, vocab_sz, seed,
-      static_cast<int>(tp_rank), static_cast<int>(tp_size),
-      p_hdr, l_hdr, p_seq, cand_ids.data_ptr<int32_t>(), d_s4_fast_done);
-
-  stage4_68cta_hist256_kernel<<<68, 256, 0, stream>>>(
-      d_certified, ub_buf.data_ptr<float>(), static_cast<int>(valid_n),
-      inv_T, mp, tk, tp, vocab_sz, cand_ids.data_ptr<int32_t>());
-
-  stage4_pick_bucket_kernel<<<1, 256, 0, stream>>>(
-      d_certified, tk, tp, vocab_sz, static_cast<int>(tp_size),
-      p_cand, l_cand, p_hdr, l_hdr, p_seq, cand_ids.data_ptr<int32_t>());
-
-  stage4_68cta_compact_and_gumbel_kernel<<<68, 256, 0, stream>>>(
-      d_certified, ub_buf.data_ptr<float>(), static_cast<int>(valid_n),
-      static_cast<uint32_t>(vocab_start), inv_T, mp, d_pos,
-      cand_ids.data_ptr<int32_t>(), cand_vals.data_ptr<float>(),
-      reinterpret_cast<uint32_t*>(cand_gids.data_ptr<int32_t>()));
-
-  stage4_finish_small_kernel<<<1, 256, 0, stream>>>(
-      d_certified, cand_vals.data_ptr<float>(),
-      reinterpret_cast<const uint32_t*>(cand_gids.data_ptr<int32_t>()),
-      inv_T, tk, tp, vocab_sz, d_pos,
-      static_cast<int>(tp_rank), static_cast<int>(tp_size),
-      p_cand, l_cand, p_hdr, l_hdr, p_seq,
-      cand_ids.data_ptr<int32_t>(), d_s4_fast_done, out_id.data_ptr<int64_t>());
-
-  stage4_bisect_and_sample_kernel<<<1, 256, 0, stream>>>(
-      d_certified, d_s4_fast_done, ub_buf.data_ptr<float>(),
-      static_cast<int>(valid_n), static_cast<uint32_t>(vocab_start), vocab_sz,
-      d_fb_zmax_ord, d_fb_zmin_ord,
-      T, inv_T, mp, tk, tp, seed, d_pos,
-      static_cast<int>(tp_rank), static_cast<int>(tp_size),
-      p_cand, l_cand, p_hdr, l_hdr, p_seq, out_id.data_ptr<int64_t>());
+  launch_stage4_exact_sample_chain(
+      stream, d_certified, d_fb_zmax_ord, d_fb_zmin_ord, d_s4_fast_done,
+      p_h, p_w, p_e, bx4, kb, static_cast<int>(valid_n), static_cast<uint32_t>(vocab_start),
+      vocab_sz, pm_ptr, oc_ptr, r_p, inv_r_p, f_p, p_p, T, inv_T, mp, tk, tp,
+      seed, d_pos, ub_buf.data_ptr<float>(), cand_ids.data_ptr<int32_t>(),
+      cand_vals.data_ptr<float>(), reinterpret_cast<uint32_t*>(cand_gids.data_ptr<int32_t>()),
+      out_id.data_ptr<int64_t>(), static_cast<int>(tp_rank), static_cast<int>(tp_size),
+      p_cand, l_cand, p_hdr, l_hdr, p_seq);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+#include "q8_topk_exact.cuh"
 
 }  // namespace sm75_exact_lmhead
 
@@ -3933,10 +3872,39 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("build_q4_index", &sm75_exact_lmhead::build_q4_index);
   m.def("stage1_incumbent", &sm75_exact_lmhead::exact_lmhead_stage1_incumbent);
   m.def("stage2_verify", &sm75_exact_lmhead::exact_lmhead_stage2_verify);
-  m.def("stage1_incumbent_m", &sm75_exact_lmhead::exact_lmhead_stage1_incumbent_m);
-  m.def("stage2_verify_m", &sm75_exact_lmhead::exact_lmhead_stage2_verify_m);
+  m.def("stage1_incumbent_m", &sm75_exact_lmhead::exact_lmhead_stage1_incumbent_m,
+        py::arg("h"), py::arg("q4_packed"), py::arg("row_meta"),
+        py::arg("nf12_packed"), py::arg("nf12_escapes"), py::arg("exp_base"),
+        py::arg("valid_n"), py::arg("h_packed_i4"), py::arg("h_stats"),
+        py::arg("ub_buf"), py::arg("ctrl_u64"), py::arg("ctrl_u32"),
+        py::arg("tau_local"), py::arg("active_m") = c10::nullopt);
+  m.def("stage2_verify_m", &sm75_exact_lmhead::exact_lmhead_stage2_verify_m,
+        py::arg("h"), py::arg("nf12_packed"), py::arg("nf12_escapes"),
+        py::arg("exp_base"), py::arg("N_stride"), py::arg("valid_n"),
+        py::arg("vocab_start"), py::arg("ub_buf"), py::arg("tau_global"),
+        py::arg("cand_ids"), py::arg("cand_masks"), py::arg("ctrl_u64"),
+        py::arg("ctrl_u32"), py::arg("out_val"), py::arg("out_id"),
+        py::arg("active_m") = c10::nullopt);
   m.def("greedy_reject_from_argmax", &sm75_exact_lmhead::greedy_reject_from_argmax);
   m.def("stage1_filtered_incumbent", &sm75_exact_lmhead::exact_lmhead_stage1_filtered_incumbent);
   m.def("stage2_filtered_sample", &sm75_exact_lmhead::exact_lmhead_stage2_filtered_sample);
   m.def("direct_stage4_sample", &sm75_exact_lmhead::exact_lmhead_direct_stage4_sample);
+  m.def("build_q8_index", &sm75_exact_lmhead::build_q8_index);
+  m.def("q8_topk_m", &sm75_exact_lmhead::exact_lmhead_q8_topk_m,
+        py::arg("h"), py::arg("q8_packed"), py::arg("row_meta_q8"),
+        py::arg("nf12_packed"), py::arg("nf12_escapes"), py::arg("exp_base"),
+        py::arg("valid_n"), py::arg("vocab_start"), py::arg("temperature"),
+        py::arg("top_k"), py::arg("top_p"), py::arg("rep_p"),
+        py::arg("freq_p"), py::arg("pres_p"), py::arg("seed"),
+        py::arg("pos_gpu"), py::arg("prompt_bin_mask_row"),
+        py::arg("output_bin_counts_row"), py::arg("draft_sampled"),
+        py::arg("sample_m1"), py::arg("h_q8_mma"), py::arg("h_stats_m"),
+        py::arg("ub_buf_m"), py::arg("cand_ids"), py::arg("cand_masks"),
+        py::arg("q8_ctrl_u32"), py::arg("q8_hist_u32"), py::arg("q8_inc_rows"),
+        py::arg("q8_inc_vals"), py::arg("tau_global_m"), py::arg("q8_surv_vals"),
+        py::arg("q8_surv_gids"), py::arg("out_vals"), py::arg("out_ids"),
+        py::arg("out_eff_seed"), py::arg("tp_rank"), py::arg("tp_size"),
+        py::arg("peer_cand_ptr"), py::arg("local_cand_ptr"),
+        py::arg("peer_hdr_ptr"), py::arg("local_hdr_ptr"),
+        py::arg("d_lmh_seq_ptr"), py::arg("active_m") = c10::nullopt);
 }

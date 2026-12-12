@@ -13,6 +13,8 @@
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "hvllm_arch.cuh"
+#include "hvllm_doorbell.cuh"
 
 #include <cstdint>
 #include <cstring>
@@ -26,7 +28,7 @@ constexpr int kHiddenDim = 2048;
 constexpr int kHcCount = 4;
 
 constexpr int kNumAgSlots = 2;
-constexpr int kAgGridCtas = 68;
+constexpr int kMaxAgGridCtas = hvllm::kMaxGridCtas;
 constexpr int kNumTopkSlots = 4;
 constexpr int kNumHcLrSlots = 4;
 constexpr int kNumPrepushSlots = 4;
@@ -38,7 +40,7 @@ constexpr int kHcUpCtas = 64;
 struct IpcLayout {
     size_t small_data_off;   // [2][64 * 2048] half (zero-initialized for in-band -0.0 polling)
     size_t ag_data_off;      // [2][max_ag_bytes] uint8
-    size_t ag_flag_off;      // [2][68] uint32
+    size_t ag_flag_off;      // [2][kMaxAgGridCtas] uint32
     size_t topk_data_off;    // [4][64 * 16] uint8
     size_t topk_flag_off;    // [4] uint32
     size_t scale_data_off;   // [2][64] uint32 (zero-initialized for in-band 0u sentinel)
@@ -49,6 +51,11 @@ struct IpcLayout {
     size_t m1_hc_out_off;    // [2][128] uint4 (4 KB dedicated M=1 fused HC out IPC)
     size_t lmh_cand_off;     // [2][4096] uint64 (64 KB Track 6 universal exact lm_head cand IPC)
     size_t lmh_hdr_off;      // [2][8] uint32 (64 B aligned to 256 B header + bisection sync)
+    size_t sm_hc_pp_off;     // [4][kMaxSmHcTokens * 256] uint4 (512 KB M=2..32 HC prepush/combine IPC)
+    size_t sm_hc_lr_off;     // [4][kMaxSmHcTokens * 16] uint4 (32 KB M=2..32 HC lowrank IPC)
+    size_t sm_hc_out_off;    // [2][kMaxSmHcTokens * 128] uint4 (128 KB M=2..32 HC out AllGather IPC)
+    size_t topkm_data_off;   // [4][32 * 16] Top1Entry (32 KB Phase 7 Step 2 IPC TopK-16 merge)
+    size_t topkm_flag_off;   // [4] uint32
     size_t total_bytes;
 };
 
@@ -64,7 +71,7 @@ IpcLayout make_layout(size_t max_ag_bytes) {
     l.ag_data_off = off;
     off += align256(static_cast<size_t>(kNumAgSlots) * align256(max_ag_bytes));
     l.ag_flag_off = off;
-    off += align256(static_cast<size_t>(kNumAgSlots) * kAgGridCtas * sizeof(uint32_t));
+    off += align256(static_cast<size_t>(kNumAgSlots) * kMaxAgGridCtas * sizeof(uint32_t));
     l.topk_data_off = off;
     off += align256(static_cast<size_t>(kNumTopkSlots) * 64ULL * 16ULL);
     l.topk_flag_off = off;
@@ -85,6 +92,16 @@ IpcLayout make_layout(size_t max_ag_bytes) {
     off += align256(2ULL * 4096ULL * sizeof(uint64_t));
     l.lmh_hdr_off = off;
     off += align256(2ULL * 8ULL * sizeof(uint32_t));
+    l.sm_hc_pp_off = off;
+    off += align256(4ULL * static_cast<size_t>(hvllm::kMaxSmHcTokens) * 256ULL * sizeof(uint4));
+    l.sm_hc_lr_off = off;
+    off += align256(4ULL * static_cast<size_t>(hvllm::kMaxSmHcTokens) * 16ULL * sizeof(uint4));
+    l.sm_hc_out_off = off;
+    off += align256(2ULL * static_cast<size_t>(hvllm::kMaxSmHcTokens) * 128ULL * sizeof(uint4));
+    l.topkm_data_off = off;
+    off += align256(4ULL * 32ULL * 16ULL * 16ULL);
+    l.topkm_flag_off = off;
+    off += align256(4ULL * sizeof(uint32_t));
     l.total_bytes = off;
     return l;
 }
@@ -95,6 +112,7 @@ struct IpcState {
     int rank = -1;
     int local_dev = -1;
     int peer_dev = -1;
+    int ag_grid_ctas = 68;
     size_t max_ag_bytes = 0;
     size_t ag_slot_stride = 0;
     IpcLayout layout{};
@@ -116,6 +134,10 @@ struct IpcState {
     uint32_t* d_m1_hc_seq = nullptr;
     uint32_t* d_m1_hc_sync = nullptr;
     uint32_t* d_lmh_seq = nullptr;
+    uint32_t* d_sm_hc_seq = nullptr;
+    uint32_t* d_sm_hc_sync = nullptr;
+    uint32_t* d_sm_pp_seq = nullptr;
+    uint32_t* d_topkm_seq = nullptr;
 
     void cleanup() {
         if (peer_opened && peer_base != nullptr) {
@@ -138,6 +160,10 @@ struct IpcState {
         if (d_m1_hc_seq != nullptr) { cudaFree(d_m1_hc_seq); d_m1_hc_seq = nullptr; }
         if (d_m1_hc_sync != nullptr) { cudaFree(d_m1_hc_sync); d_m1_hc_sync = nullptr; }
         if (d_lmh_seq != nullptr) { cudaFree(d_lmh_seq); d_lmh_seq = nullptr; }
+        if (d_sm_hc_seq != nullptr) { cudaFree(d_sm_hc_seq); d_sm_hc_seq = nullptr; }
+        if (d_sm_hc_sync != nullptr) { cudaFree(d_sm_hc_sync); d_sm_hc_sync = nullptr; }
+        if (d_sm_pp_seq != nullptr) { cudaFree(d_sm_pp_seq); d_sm_pp_seq = nullptr; }
+        if (d_topkm_seq != nullptr) { cudaFree(d_topkm_seq); d_topkm_seq = nullptr; }
     }
 
     ~IpcState() { cleanup(); }
@@ -275,9 +301,10 @@ __global__ void __launch_bounds__(256) ipc_allreduce_hc_kernel(
 
     // 3. Poll ONLY this thread's own 16-byte word from local_small_u4, then reset to +0.0.
     uint4 xr_u4;
+    uint64_t spin_hc = 0ULL;
     while (true) {
         xr_u4 = load_u4_volatile(local_small_u4, slot_u4_idx);
-        if (!has_pos_zero_u4_16(xr_u4)) {
+        if (!has_pos_zero_u4_16(xr_u4) || ++spin_hc >= hvllm::kDefaultSpinLimit) {
             break;
         }
     }
@@ -404,10 +431,10 @@ __global__ void __launch_bounds__(256) ipc_allgather_2d_kernel(
     const uint4* __restrict__ src,         // [M, row_u4]
     uint4* __restrict__ dst,               // [M, 2 * row_u4]
     uint4* __restrict__ peer_ag_buf,       // [2][slot_u4]
-    uint32_t* __restrict__ peer_ag_flag,   // [2][kAgGridCtas]
+    uint32_t* __restrict__ peer_ag_flag,   // [2][kMaxAgGridCtas]
     const uint4* __restrict__ local_ag_buf,
     const uint32_t* __restrict__ local_ag_flag,
-    uint32_t* __restrict__ d_ag_seq,       // [kAgGridCtas]
+    uint32_t* __restrict__ d_ag_seq,       // [kMaxAgGridCtas]
     int M,
     int row_u4,
     size_t slot_u4_stride,
@@ -439,13 +466,17 @@ __global__ void __launch_bounds__(256) ipc_allgather_2d_kernel(
     __syncthreads();
     if (tid == 0) {
         __threadfence_system();
-        st_rel_sys_u32(peer_ag_flag + slot * kAgGridCtas + bid, seq);
+        st_rel_sys_u32(peer_ag_flag + slot * kMaxAgGridCtas + bid, seq);
         d_ag_seq[bid] = seq + 1U;
-        const uint32_t* my_flag = local_ag_flag + slot * kAgGridCtas + bid;
+        const uint32_t* my_flag = local_ag_flag + slot * kMaxAgGridCtas + bid;
+        uint64_t spin_ag = 0ULL;
         while (ld_acq_sys_u32(my_flag) != seq) {
+            if (++spin_ag >= 8192ULL) {
 #if __CUDA_ARCH__ >= 700
-            __nanosleep(32);
+                __nanosleep(32);
 #endif
+                if (spin_ag >= hvllm::kDefaultSleepSpinLimit) break;
+            }
         }
     }
     __syncthreads();
@@ -506,10 +537,14 @@ __global__ void __launch_bounds__(64) ipc_tp2_topk1_reduce_kernel(
         __threadfence_system();
         st_rel_sys_u32(peer_flag + slot, seq);
         d_topk_seq[0] = seq + 1U;
+        uint64_t spin_tk = 0ULL;
         while (ld_acq_sys_u32(local_flag + slot) != seq) {
+            if (++spin_tk >= 8192ULL) {
 #if __CUDA_ARCH__ >= 700
-            __nanosleep(32);
+                __nanosleep(32);
 #endif
+                if (spin_tk >= hvllm::kDefaultSleepSpinLimit) break;
+            }
         }
     }
     __syncthreads();
@@ -532,6 +567,111 @@ __global__ void __launch_bounds__(64) ipc_tp2_topk1_reduce_kernel(
         if (soft_cap > 0.0f) v = tanhf(v / soft_cap) * soft_cap;
         out_val[tid] = v;
         out_id[tid] = id;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 3b (Phase 7 P7-2a): 1-Kernel TP2 NVLink IPC TopK-16 Merge (M <= 32, K <= 16)
+// Replaces 2x NCCL AllGather RING + 2nd RadixTopK + gather + cast + scale/softcap.
+// Single CTA with M warps (<= 1024 threads): 1 sys-fence + 32-lane warp bitonic sort.
+// -----------------------------------------------------------------------------
+__device__ __forceinline__ bool topk_pair_better(float va, int64_t ia, float vb, int64_t ib) {
+    if (va != vb) return va > vb;
+    return ia < ib;
+}
+
+template <bool INPUT_IS_FP32>
+__global__ void ipc_tp2_topk_merge_kernel(
+    const void* __restrict__ local_val,     // [M, K] half or float
+    const int64_t* __restrict__ local_id,   // [M, K]
+    float* __restrict__ out_val,            // [M, K] float
+    int64_t* __restrict__ out_id,           // [M, K]
+    Top1Entry* __restrict__ peer_buf,       // [4][32 * 16]
+    uint32_t* __restrict__ peer_flag,       // [4]
+    const Top1Entry* __restrict__ local_buf,// [4][32 * 16]
+    const uint32_t* __restrict__ local_flag,// [4]
+    uint32_t* __restrict__ d_topkm_seq,     // [1]
+    int M,
+    int K,
+    float scale,
+    float soft_cap
+) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t seq = d_topkm_seq[0] + 1U;
+    const uint32_t slot = seq & 3U;
+
+    float my_v = -3.402823466e+38f;
+    int64_t my_id = 0x7fffffffffffffffLL;
+    if (warp < M && lane < K) {
+        const int idx = warp * K + lane;
+        my_id = local_id[idx];
+        if constexpr (INPUT_IS_FP32) {
+            my_v = reinterpret_cast<const float*>(local_val)[idx];
+        } else {
+            my_v = __half2float(reinterpret_cast<const half*>(local_val)[idx]);
+        }
+        Top1Entry e;
+        e.id = my_id;
+        e.val = my_v;
+        e.pad = 0U;
+        uint4 raw;
+        std::memcpy(&raw, &e, sizeof(uint4));
+        st_wt_u4(reinterpret_cast<uint4*>(peer_buf + slot * 512 + warp * 16 + lane), raw);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        st_rel_sys_u32(peer_flag + slot, seq);
+        d_topkm_seq[0] = seq;
+        uint64_t spin_tk = 0ULL;
+        while (ld_acq_sys_u32(local_flag + slot) != seq) {
+            if (++spin_tk >= 8192ULL) {
+#if __CUDA_ARCH__ >= 700
+                __nanosleep(32);
+#endif
+                if (spin_tk >= hvllm::kDefaultSleepSpinLimit) break;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp >= M) return;
+    if (lane >= 16 && (lane - 16) < K) {
+        const uint4 raw = ld_cg_u4(
+            reinterpret_cast<const uint4*>(local_buf + slot * 512 + warp * 16 + (lane - 16))
+        );
+        Top1Entry pe;
+        std::memcpy(&pe, &raw, sizeof(Top1Entry));
+        my_v = pe.val;
+        my_id = pe.id;
+    }
+
+    // Exact 32-lane descending warp bitonic sort (identical tie-break on both TP ranks!)
+    #pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir_asc = ((lane & size) != 0);
+        #pragma unroll
+        for (int stride = size >> 1; stride >= 1; stride >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, my_v, stride);
+            const int64_t oid = __shfl_xor_sync(0xffffffffu, my_id, stride);
+            const bool is_hi = ((lane & stride) != 0);
+            const bool other_better = topk_pair_better(ov, oid, my_v, my_id);
+            const bool want_better = (is_hi == dir_asc);
+            if (want_better ? other_better : !other_better) {
+                my_v = ov;
+                my_id = oid;
+            }
+        }
+    }
+
+    if (lane < K) {
+        float v = my_v;
+        if (scale != 1.0f) v *= scale;
+        if (soft_cap > 0.0f) v = tanhf(v / soft_cap) * soft_cap;
+        out_val[warp * K + lane] = v;
+        out_id[warp * K + lane] = my_id;
     }
 }
 
@@ -563,10 +703,14 @@ __global__ void __launch_bounds__(256) ipc_tp2_dflash2_sync_scales_kernel(
         store_u32_volatile(peer_scale_u32 + idx, my_u);
 
         uint32_t peer_u;
+        uint64_t spin_sc = 0ULL;
         while ((peer_u = load_u32_volatile(local_scale_u32 + idx)) == 0u) {
+            if (++spin_sc >= 8192ULL) {
 #if __CUDA_ARCH__ >= 700
-            __nanosleep(16);
+                __nanosleep(16);
 #endif
+                if (spin_sc >= hvllm::kDefaultSleepSpinLimit) break;
+            }
         }
         store_u32_volatile(local_scale_u32 + idx, 0u);
         d_scale_epoch[row] = epoch ^ 1U;
@@ -618,6 +762,7 @@ py::bytes alloc_workspace(int rank, int local_dev, int64_t max_ag_bytes) {
     TORCH_CHECK(cudaSetDevice(local_dev) == cudaSuccess);
     g_ipc.rank = rank;
     g_ipc.local_dev = local_dev;
+    g_ipc.ag_grid_ctas = hvllm::device_sm_count(kMaxAgGridCtas, local_dev);
     g_ipc.max_ag_bytes = static_cast<size_t>(max_ag_bytes);
     g_ipc.ag_slot_stride = align256(g_ipc.max_ag_bytes);
     g_ipc.layout = make_layout(g_ipc.max_ag_bytes);
@@ -628,9 +773,9 @@ py::bytes alloc_workspace(int rank, int local_dev, int64_t max_ag_bytes) {
     TORCH_CHECK(cudaMalloc(&g_ipc.d_row_epoch, kMaxSmallTokens * sizeof(uint32_t)) == cudaSuccess);
     TORCH_CHECK(cudaMemset(g_ipc.d_row_epoch, 0, kMaxSmallTokens * sizeof(uint32_t)) == cudaSuccess);
 
-    TORCH_CHECK(cudaMalloc(&g_ipc.d_ag_seq, kAgGridCtas * sizeof(uint32_t)) == cudaSuccess);
-    uint32_t ones[kAgGridCtas];
-    for (int i = 0; i < kAgGridCtas; ++i) ones[i] = 1U;
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_ag_seq, kMaxAgGridCtas * sizeof(uint32_t)) == cudaSuccess);
+    uint32_t ones[kMaxAgGridCtas];
+    for (int i = 0; i < kMaxAgGridCtas; ++i) ones[i] = 1U;
     TORCH_CHECK(cudaMemcpy(g_ipc.d_ag_seq, ones, sizeof(ones), cudaMemcpyHostToDevice) == cudaSuccess);
 
     TORCH_CHECK(cudaMalloc(&g_ipc.d_topk_seq, sizeof(uint32_t)) == cudaSuccess);
@@ -649,14 +794,27 @@ py::bytes alloc_workspace(int rank, int local_dev, int64_t max_ag_bytes) {
     TORCH_CHECK(cudaMalloc(&g_ipc.d_prepush_seq, sizeof(uint32_t)) == cudaSuccess);
     TORCH_CHECK(cudaMemset(g_ipc.d_prepush_seq, 0, sizeof(uint32_t)) == cudaSuccess);
 
-    TORCH_CHECK(cudaMalloc(&g_ipc.d_m1_hc_seq, 68 * sizeof(uint32_t)) == cudaSuccess);
-    TORCH_CHECK(cudaMemset(g_ipc.d_m1_hc_seq, 0, 68 * sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_m1_hc_seq, hvllm::kHcFusedGridCtas * sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMemset(g_ipc.d_m1_hc_seq, 0, hvllm::kHcFusedGridCtas * sizeof(uint32_t)) == cudaSuccess);
 
     TORCH_CHECK(cudaMalloc(&g_ipc.d_m1_hc_sync, 4 * sizeof(uint32_t)) == cudaSuccess);
     TORCH_CHECK(cudaMemset(g_ipc.d_m1_hc_sync, 0, 4 * sizeof(uint32_t)) == cudaSuccess);
 
     TORCH_CHECK(cudaMalloc(&g_ipc.d_lmh_seq, sizeof(uint32_t)) == cudaSuccess);
     TORCH_CHECK(cudaMemcpy(g_ipc.d_lmh_seq, &one, sizeof(uint32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_sm_hc_seq, hvllm::kHcFusedGridCtas * sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMemset(g_ipc.d_sm_hc_seq, 0, hvllm::kHcFusedGridCtas * sizeof(uint32_t)) == cudaSuccess);
+
+    // [0..3]=xn_ready, [4..7]=lr_ready, [8..8+kMaxSmHcTokens-1]=td_row, [8+kMaxSmHcTokens]=td_pp
+    constexpr size_t kSmHcSyncCount = 8 + hvllm::kMaxSmHcTokens + 8;
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_sm_hc_sync, kSmHcSyncCount * sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMemset(g_ipc.d_sm_hc_sync, 0, kSmHcSyncCount * sizeof(uint32_t)) == cudaSuccess);
+
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_sm_pp_seq, sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMemset(g_ipc.d_sm_pp_seq, 0, sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMalloc(&g_ipc.d_topkm_seq, sizeof(uint32_t)) == cudaSuccess);
+    TORCH_CHECK(cudaMemset(g_ipc.d_topkm_seq, 0, sizeof(uint32_t)) == cudaSuccess);
 
     cudaIpcMemHandle_t handle{};
     TORCH_CHECK(cudaIpcGetMemHandle(&handle, g_ipc.local_base) == cudaSuccess);
@@ -726,6 +884,22 @@ std::tuple<int64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, 
         reinterpret_cast<uint64_t>(g_ipc.d_prepush_seq),
         reinterpret_cast<uint64_t>(g_ipc.d_m1_hc_seq),
         reinterpret_cast<uint64_t>(g_ipc.d_m1_hc_sync),
+    };
+}
+
+std::tuple<int64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t> get_sm_hc_ptrs() {
+    TORCH_CHECK(g_ipc.peer_opened, "sm75_ipc_ops peer not initialized");
+    return {
+        static_cast<int64_t>(g_ipc.rank),
+        reinterpret_cast<uint64_t>(g_ipc.peer_base + g_ipc.layout.sm_hc_lr_off),
+        reinterpret_cast<uint64_t>(g_ipc.local_base + g_ipc.layout.sm_hc_lr_off),
+        reinterpret_cast<uint64_t>(g_ipc.peer_base + g_ipc.layout.sm_hc_out_off),
+        reinterpret_cast<uint64_t>(g_ipc.local_base + g_ipc.layout.sm_hc_out_off),
+        reinterpret_cast<uint64_t>(g_ipc.peer_base + g_ipc.layout.sm_hc_pp_off),
+        reinterpret_cast<uint64_t>(g_ipc.local_base + g_ipc.layout.sm_hc_pp_off),
+        reinterpret_cast<uint64_t>(g_ipc.d_sm_pp_seq),
+        reinterpret_cast<uint64_t>(g_ipc.d_sm_hc_seq),
+        reinterpret_cast<uint64_t>(g_ipc.d_sm_hc_sync),
     };
 }
 
@@ -928,7 +1102,7 @@ torch::Tensor ipc_allgather_2d(torch::Tensor src) {
     const size_t slot_u4_stride = g_ipc.ag_slot_stride >> 4;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
 
-    ipc_allgather_2d_kernel<<<kAgGridCtas, 256, 0, stream>>>(
+    ipc_allgather_2d_kernel<<<g_ipc.ag_grid_ctas, 256, 0, stream>>>(
         reinterpret_cast<const uint4*>(src.data_ptr()),
         reinterpret_cast<uint4*>(dst.data_ptr()),
         peer_ag, peer_flag, local_ag, local_flag,
@@ -966,6 +1140,55 @@ std::tuple<torch::Tensor, torch::Tensor> ipc_tp2_topk1_reduce(
         g_ipc.d_topk_seq, M, g_ipc.rank,
         static_cast<float>(scale), static_cast<float>(soft_cap)
     );
+    return {out_id, out_val};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> ipc_tp2_topk_merge(
+    torch::Tensor local_val,
+    torch::Tensor local_id,
+    double scale,
+    double soft_cap
+) {
+    TORCH_CHECK(g_ipc.peer_opened, "sm75_ipc_ops peer not initialized");
+    auto val_c = local_val.contiguous();
+    auto id_c = local_id.contiguous();
+    TORCH_CHECK(val_c.dim() == 2 && id_c.dim() == 2 && val_c.sizes() == id_c.sizes());
+    const int M = static_cast<int>(val_c.size(0));
+    const int K = static_cast<int>(val_c.size(1));
+    TORCH_CHECK(M > 0 && M <= 32 && K > 0 && K <= 16);
+    TORCH_CHECK(id_c.scalar_type() == torch::kInt64);
+    const bool is_f32 = (val_c.scalar_type() == torch::kFloat32);
+    TORCH_CHECK(is_f32 || val_c.scalar_type() == torch::kFloat16);
+
+    auto out_id = torch::empty({M, K}, id_c.options());
+    auto out_val = torch::empty({M, K}, val_c.options().dtype(torch::kFloat32));
+    auto* peer_buf = reinterpret_cast<Top1Entry*>(g_ipc.peer_base + g_ipc.layout.topkm_data_off);
+    auto* peer_flag = reinterpret_cast<uint32_t*>(g_ipc.peer_base + g_ipc.layout.topkm_flag_off);
+    const auto* local_buf = reinterpret_cast<const Top1Entry*>(g_ipc.local_base + g_ipc.layout.topkm_data_off);
+    const auto* local_flag = reinterpret_cast<const uint32_t*>(g_ipc.local_base + g_ipc.layout.topkm_flag_off);
+
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    if (is_f32) {
+        ipc_tp2_topk_merge_kernel<true><<<1, M * 32, 0, stream>>>(
+            val_c.data_ptr<float>(),
+            id_c.data_ptr<int64_t>(),
+            out_val.data_ptr<float>(),
+            out_id.data_ptr<int64_t>(),
+            peer_buf, peer_flag, local_buf, local_flag,
+            g_ipc.d_topkm_seq, M, K,
+            static_cast<float>(scale), static_cast<float>(soft_cap)
+        );
+    } else {
+        ipc_tp2_topk_merge_kernel<false><<<1, M * 32, 0, stream>>>(
+            val_c.data_ptr<at::Half>(),
+            id_c.data_ptr<int64_t>(),
+            out_val.data_ptr<float>(),
+            out_id.data_ptr<int64_t>(),
+            peer_buf, peer_flag, local_buf, local_flag,
+            g_ipc.d_topkm_seq, M, K,
+            static_cast<float>(scale), static_cast<float>(soft_cap)
+        );
+    }
     return {out_id, out_val};
 }
 
@@ -1035,9 +1258,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("ipc_allreduce_hc_combine_prepushed", &ipc_allreduce_hc_combine_prepushed);
     m.def("get_prepush_ptrs", &get_prepush_ptrs);
     m.def("get_m1_hc_ptrs", &get_m1_hc_ptrs);
+    m.def("get_sm_hc_ptrs", &get_sm_hc_ptrs);
     m.def("get_lmh_cand_ptrs", &get_lmh_cand_ptrs);
     m.def("ipc_allgather_2d", &ipc_allgather_2d);
     m.def("ipc_tp2_topk1_reduce", &ipc_tp2_topk1_reduce);
+    m.def("ipc_tp2_topk_merge", &ipc_tp2_topk_merge);
     m.def("ipc_tp2_topk1_reduce_f32_into", &ipc_tp2_topk1_reduce_f32_into);
     m.def("ipc_tp2_dflash2_sync_scales", &ipc_tp2_dflash2_sync_scales);
     m.def("get_hc_tp2_ptrs", &get_hc_tp2_ptrs);

@@ -5,20 +5,22 @@ from functools import lru_cache
 
 import torch
 
+from vllm.hvllm.arch_caps import get_device_sm_count, hvllm_kernels_enabled
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
 _CARVEOUT_DONE = False
-_SM_COUNT_CACHE: dict[int, int] = {}
 
 
 @lru_cache(maxsize=1)
 def _load_extension():
+    if not hvllm_kernels_enabled():
+        return None
     try:
         from . import qwen4_sm75_qsa_indexer
     except ImportError as exc:
-        logger.warning("SM75 QSA indexer WMMA extension unavailable: %s", exc)
+        logger.warning("H-vLLM QSA indexer WMMA extension unavailable: %s", exc)
         return None
     return qwen4_sm75_qsa_indexer
 
@@ -31,15 +33,6 @@ def _ensure_carveout(extension) -> None:
     _CARVEOUT_DONE = True
 
 
-def _get_sm_count(device: torch.device) -> int:
-    idx = 0 if device.index is None else int(device.index)
-    sm_count = _SM_COUNT_CACHE.get(idx)
-    if sm_count is None:
-        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
-        _SM_COUNT_CACHE[idx] = sm_count
-    return sm_count
-
-
 def launch_qsa_indexer_decode(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -47,6 +40,7 @@ def launch_qsa_indexer_decode(
     visible_blocks: torch.Tensor,
     logits: torch.Tensor,
     decode_query_len: int,
+    active_m: torch.Tensor | None = None,
 ) -> bool:
     if q.dtype != torch.float16 or k_cache.dtype != torch.float16:
         return False
@@ -68,7 +62,7 @@ def launch_qsa_indexer_decode(
         return False
     if logits.dtype != torch.float32 or logits.stride(1) != 1:
         return False
-    if not (1 <= decode_query_len <= 8):
+    if not (1 <= decode_query_len <= 32):
         return False
 
     extension = _load_extension()
@@ -83,7 +77,7 @@ def launch_qsa_indexer_decode(
         return True
 
     max_tiles = (columns + 31) // 32
-    sm_count = _get_sm_count(q.device)
+    sm_count = get_device_sm_count(q.device)
     target_ctas = (sm_count * 4 + num_requests - 1) // num_requests
     grid_y = min(max_tiles, max(1, target_ctas))
 
@@ -95,6 +89,7 @@ def launch_qsa_indexer_decode(
         logits,
         int(decode_query_len),
         int(grid_y),
+        active_m,
     )
 
     if torch.cuda.is_current_stream_capturing():
